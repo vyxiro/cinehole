@@ -1,0 +1,333 @@
+import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Puzzle, Search as SearchIcon, RefreshCw, X, Sparkles, Trash2 } from 'lucide-react';
+import { addonsApi, extensionsApi, normalizeExtensionItem } from '../api/client';
+import { useApp } from '../context/AppContext';
+import type { MediaItem } from '../types';
+import { HeroCarousel } from '../components/HeroCarousel';
+import { ContinueWatchingCard, MediaCard, MediaRow } from '../components/MediaRow';
+
+let cachedHomeKey = '';
+let cachedHero: MediaItem[] = [];
+let cachedSections: Array<{ title: string; items: MediaItem[]; badge?: string }> = [];
+
+export function HomePage() {
+  const navigate = useNavigate();
+  const { state, updateSettings, removeHistoryItem, clearHistory, notify } = useApp();
+  const [sections, setSections] = useState<Array<{ title: string; items: MediaItem[]; badge?: string }>>(cachedSections);
+  const [heroItems, setHeroItems] = useState<MediaItem[]>(cachedHero);
+  const [loading, setLoading] = useState(cachedSections.length === 0);
+  const [error, setError] = useState<string | null>(null);
+  const [providerModalOpen, setProviderModalOpen] = useState(false);
+  const [viewAll, setViewAll] = useState<{ title: string; items: MediaItem[] } | null>(null);
+
+  const activeExt =
+    state?.extensions.find((e) => e.packageName === state.settings.activeExtensionId) ||
+    state?.extensions[0] ||
+    null;
+
+  const loadFeed = async (forceRefresh = false) => {
+    const extKey = activeExt?.packageName || '';
+    if (!forceRefresh && cachedHomeKey === extKey && cachedSections.length > 0) {
+      setHeroItems(cachedHero);
+      setSections(cachedSections);
+      setLoading(false);
+      return;
+    }
+    if (cachedSections.length === 0) setLoading(true);
+    setError(null);
+    const out: Array<{ title: string; items: MediaItem[]; badge?: string }> = [];
+
+    try {
+      const archiveExt = state?.extensions.find(
+        (e) => e.packageName === 'dev.cinehole.archive' && e.enabled !== false && e.packageName !== activeExt?.packageName,
+      );
+      const kitsuAddon = state?.addons.find((a) => a.id === 'community.anime.kitsu' && a.enabled !== false);
+
+      const [extRes, popMovies, popSeries, archiveRes, kitsuRes] = await Promise.allSettled([
+        activeExt && activeExt.enabled !== false
+          ? extensionsApi.run<Record<string, Array<Record<string, unknown>>>>(activeExt.packageName, 'getHome')
+          : Promise.resolve(null),
+        addonsApi.catalog('https://v3-cinemeta.strem.io/manifest.json', 'movie', 'top'),
+        addonsApi.catalog('https://v3-cinemeta.strem.io/manifest.json', 'series', 'top'),
+        archiveExt
+          ? extensionsApi.run<Record<string, Array<Record<string, unknown>>>>(archiveExt.packageName, 'getHome')
+          : Promise.resolve(null),
+        kitsuAddon ? addonsApi.catalog(kitsuAddon.manifestUrl, 'anime', 'kitsu-anime-trending') : Promise.resolve([]),
+      ]);
+
+      let extTrending: MediaItem[] = [];
+      if (extRes.status === 'fulfilled' && extRes.value && typeof extRes.value === 'object' && activeExt) {
+        for (const [k, list] of Object.entries(extRes.value)) {
+          if (!Array.isArray(list) || list.length === 0) continue;
+          const mapped = list.map((r) => normalizeExtensionItem(r, activeExt.packageName));
+          if (k.toLowerCase() === 'trending') extTrending = mapped;
+          out.push({ title: k, items: mapped, badge: activeExt.name });
+        }
+      }
+
+      if (popMovies.status === 'fulfilled' && popMovies.value.length > 0) {
+        out.push({ title: 'Popular Movies', items: popMovies.value.slice(0, 24), badge: 'Cinemeta' });
+      }
+      if (popSeries.status === 'fulfilled' && popSeries.value.length > 0) {
+        out.push({ title: 'Popular Series', items: popSeries.value.slice(0, 24), badge: 'Cinemeta' });
+      }
+
+      if (archiveRes.status === 'fulfilled' && archiveRes.value && archiveExt) {
+        const firstEntry = Object.entries(archiveRes.value).find(([, list]) => Array.isArray(list) && list.length > 0);
+        if (firstEntry) {
+          out.push({
+            title: firstEntry[0],
+            items: firstEntry[1].map((r) => normalizeExtensionItem(r, archiveExt.packageName)),
+            badge: archiveExt.name,
+          });
+        }
+      }
+      if (kitsuRes.status === 'fulfilled' && kitsuRes.value.length > 0) {
+        out.push({ title: 'Trending Anime', items: kitsuRes.value.slice(0, 24), badge: 'Anime Kitsu' });
+      }
+
+      const cinemetaHero = popMovies.status === 'fulfilled' ? popMovies.value.slice(0, 8) : [];
+      // Show rich Cinemeta movies with HD logos by default, or custom user-installed extension's Trending
+      const isCustomExt = activeExt && !activeExt.builtIn && extTrending.length > 0;
+      const nextHero = isCustomExt ? extTrending : cinemetaHero.length > 0 ? cinemetaHero : extTrending;
+      cachedHomeKey = activeExt?.packageName || '';
+      cachedHero = nextHero;
+      cachedSections = out;
+      setHeroItems(nextHero);
+      setSections(out);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (state) void loadFeed();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeExt?.packageName, Boolean(state)]);
+
+  const openDetails = (item: MediaItem) => {
+    navigate(`/details/${encodeURIComponent(item.id)}`, { state: { item } });
+  };
+
+  const history = state?.history || [];
+
+  return (
+    <div>
+      {loading && sections.length === 0 ? (
+        <div>
+          <div className="sky-hero skeleton" />
+          <div className="content-pad" style={{ display: 'flex', gap: 14, overflow: 'hidden' }}>
+            {Array.from({ length: 7 }).map((_, i) => (
+              <div
+                key={i}
+                className="skeleton"
+                style={{ width: 162, height: 243, borderRadius: 12, flexShrink: 0 }}
+              />
+            ))}
+          </div>
+        </div>
+      ) : (
+        <>
+          <HeroCarousel
+            items={heroItems}
+            onOpenDetails={openDetails}
+            topLeft={
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <span style={{ fontSize: 22, fontWeight: 800, color: '#fff', textShadow: '0 2px 10px rgba(0,0,0,0.6)' }}>
+                  CineHole
+                </span>
+                {activeExt && (
+                  <button
+                    type="button"
+                    onClick={() => setProviderModalOpen(true)}
+                    className="pill-btn ghost"
+                    style={{ padding: '5px 12px', fontSize: 12 }}
+                  >
+                    <Puzzle size={13} /> {activeExt.name}
+                  </button>
+                )}
+              </div>
+            }
+            topRight={
+              <>
+                <button
+                  type="button"
+                  className="glass-circle"
+                  onClick={() => setProviderModalOpen(true)}
+                  title="Switch Extension Provider"
+                >
+                  <Puzzle size={17} />
+                </button>
+                <button
+                  type="button"
+                  className="glass-circle"
+                  onClick={() => void loadFeed(true)}
+                  title="Refresh Feed"
+                >
+                  <RefreshCw size={16} className={loading ? 'spin' : ''} />
+                </button>
+                <button
+                  type="button"
+                  className="glass-circle"
+                  onClick={() => navigate('/search')}
+                  title="Search"
+                >
+                  <SearchIcon size={17} />
+                </button>
+              </>
+            }
+          />
+
+          <div className="content-pad">
+            {error && (
+              <div
+                className="panel"
+                style={{
+                  marginBottom: 20,
+                  borderColor: 'rgba(239,68,68,0.45)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <span>{error}</span>
+                <button type="button" className="pill-btn" onClick={() => void loadFeed()}>
+                  Retry
+                </button>
+              </div>
+            )}
+
+            {history.length > 0 && (
+              <section className="shelf">
+                <div className="shelf-header">
+                  <div className="shelf-title-wrap">
+                    <h2 className="shelf-title">Continue Watching</h2>
+                    <span className="shelf-underline" />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void clearHistory()}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      background: 'transparent',
+                      border: 'none',
+                      color: 'var(--text-muted)',
+                      fontSize: 13,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Trash2 size={14} /> Clear All
+                  </button>
+                </div>
+                <div className="shelf-scroll no-scrollbar">
+                  {history.slice(0, 14).map((h) => (
+                    <ContinueWatchingCard
+                      key={h.id}
+                      entry={h}
+                      onOpen={openDetails}
+                      onRemove={(id) => void removeHistoryItem(id)}
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {sections.map((sec) => (
+              <MediaRow
+                key={`${sec.title}_${sec.badge || ''}`}
+                title={sec.title}
+                badge={sec.badge}
+                items={sec.items}
+                onSelect={openDetails}
+                onViewAll={() => setViewAll({ title: sec.title, items: sec.items })}
+              />
+            ))}
+          </div>
+        </>
+      )}
+
+      {providerModalOpen && state && (
+        <div className="modal-backdrop" onClick={() => setProviderModalOpen(false)}>
+          <div className="modal-card" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+              <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700 }}>Active Extension</h2>
+              <button type="button" className="icon-circle" onClick={() => setProviderModalOpen(false)}>
+                <X size={18} />
+              </button>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {state.extensions.map((ext) => {
+                const selected = ext.packageName === activeExt?.packageName;
+                return (
+                  <button
+                    key={ext.packageName}
+                    type="button"
+                    onClick={() => {
+                      void updateSettings({ activeExtensionId: ext.packageName });
+                      setProviderModalOpen(false);
+                      notify('Switched Home Provider', ext.name, 'success');
+                    }}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '12px 14px',
+                      borderRadius: 14,
+                      border: selected ? '1px solid var(--primary)' : '1px solid var(--border-strong)',
+                      background: selected ? 'var(--primary-glow)' : 'var(--bg-elevated)',
+                      color: 'var(--text)',
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: 15 }}>{ext.name}</div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        {ext.packageName} · v{ext.version}
+                      </div>
+                    </div>
+                    {selected && <Sparkles size={16} style={{ color: 'var(--primary)' }} />}
+                  </button>
+                );
+              })}
+            </div>
+            <div style={{ marginTop: 14, fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center' }}>
+              All {state.extensions.length} SkyStream extensions · {state.nuvioPlugins.length} Nuvio scrapers · {state.addons.length} Stremio add-ons pre-loaded
+            </div>
+          </div>
+        </div>
+      )}
+
+      {viewAll && (
+        <div className="modal-backdrop" onClick={() => setViewAll(null)}>
+          <div className="modal-card" style={{ maxWidth: 1040 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 18 }}>
+              <h2 style={{ margin: 0, fontSize: 22, fontWeight: 700 }}>{viewAll.title}</h2>
+              <button type="button" className="icon-circle" onClick={() => setViewAll(null)}>
+                <X size={18} />
+              </button>
+            </div>
+            <div className="media-grid">
+              {viewAll.items.map((item) => (
+                <MediaCard
+                  key={item.id}
+                  item={item}
+                  onClick={(it) => {
+                    setViewAll(null);
+                    openDetails(it);
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

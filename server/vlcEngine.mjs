@@ -1,0 +1,375 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import { DATA_DIR } from './storage.mjs';
+import { isAllowedPublicUrl, unpackProxyTarget } from './proxy.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const VLC_CACHE_DIR = path.join(DATA_DIR, 'vlc-cache');
+const DEFAULT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+let cachedBins = null;
+const probeCache = new Map(); // url -> { at, info }
+const activeSessions = new Map(); // sessionId -> { id, dir, proc, rawUrl, durationSec, startSec, lastTouch, killed }
+const MAX_ACTIVE_SESSIONS = 3;
+const IDLE_TIMEOUT_MS = 45_000;
+
+export async function findFfmpegBins() {
+  if (cachedBins) return cachedBins;
+  const candidates = [
+    { ffmpeg: 'ffmpeg', ffprobe: 'ffprobe' },
+    {
+      ffmpeg: 'C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe',
+      ffprobe: 'C:\\ProgramData\\chocolatey\\bin\\ffprobe.exe',
+    },
+  ];
+  for (const c of candidates) {
+    try {
+      await execFileAsync(c.ffmpeg, ['-version'], { timeout: 2500 });
+      cachedBins = c;
+      return c;
+    } catch {
+      // try next
+    }
+  }
+  cachedBins = { ffmpeg: null, ffprobe: null };
+  return cachedBins;
+}
+
+function buildFfmpegHeadersArg(customHeaders = {}) {
+  const merged = {
+    'User-Agent': customHeaders['User-Agent'] || customHeaders['user-agent'] || DEFAULT_UA,
+    ...customHeaders,
+  };
+  return (
+    Object.entries(merged)
+      .filter(([k, v]) => v != null && k.toLowerCase() !== 'host')
+      .map(([k, v]) => `${k}: ${String(v)}`)
+      .join('\r\n') + '\r\n'
+  );
+}
+
+export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) {
+  const unpacked = unpackProxyTarget(maybeProxiedUrl);
+  const absUrl = unpacked.url || maybeProxiedUrl;
+  const hdrs = customHeaders || unpacked.headers || {};
+
+  if (!absUrl || absUrl.startsWith('/api/')) {
+    return { available: false, needsRemux: false };
+  }
+  if (!isAllowedPublicUrl(absUrl)) {
+    throw new Error('Disallowed stream URL');
+  }
+
+  const cached = probeCache.get(absUrl);
+  if (cached && Date.now() - cached.at < 10 * 60_000) {
+    return cached.info;
+  }
+
+  const { ffprobe } = await findFfmpegBins();
+  if (!ffprobe) {
+    return { available: false, needsRemux: /\.(mkv|avi|flv|wmv|ts)(\?|$)/i.test(absUrl) };
+  }
+
+  const args = [
+    '-v',
+    'quiet',
+    '-print_format',
+    'json',
+    '-show_format',
+    '-show_streams',
+    '-headers',
+    buildFfmpegHeadersArg(hdrs),
+    '-rw_timeout',
+    '4000000',
+    absUrl,
+  ];
+
+  try {
+    const { stdout } = await execFileAsync(ffprobe, args, { timeout: 5000, maxBuffer: 2 * 1024 * 1024 });
+    const parsed = JSON.parse(stdout || '{}');
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const video = streams.find((s) => s.codec_type === 'video');
+    const audioTracks = streams.filter((s) => s.codec_type === 'audio');
+    const audio = audioTracks[0];
+    const fmt = String(parsed.format?.format_name || '').toLowerCase();
+    const durationSec = parsed.format?.duration ? Number(parsed.format.duration) : 0;
+
+    const vCodec = String(video?.codec_name || '').toLowerCase();
+    const aCodec = String(audio?.codec_name || '').toLowerCase();
+    const isHls = fmt.includes('hls') || fmt.includes('applehttp');
+    const isMatroskaOrNonNative =
+      fmt.includes('matroska') || fmt.includes('avi') || fmt.includes('mpegts') || fmt.includes('flv');
+    const unsupportedAudio =
+      Boolean(aCodec) && !['aac', 'mp3', 'opus', 'vorbis', 'flac'].includes(aCodec);
+    const copyableVideo = ['h264', 'avc', 'hevc', 'h265'].includes(vCodec);
+
+    // Chrome can struggle with MKV+AC3/DTS/E-AC3 or multi-audio DTS or raw MPEG-TS
+    const needsRemux =
+      !isHls &&
+      (unsupportedAudio ||
+        fmt.includes('avi') ||
+        fmt.includes('flv') ||
+        fmt.includes('asf') ||
+        (fmt.includes('matroska') && (unsupportedAudio || vCodec === 'hevc' || vCodec === 'h265' || audioTracks.length > 1)));
+
+    const info = {
+      available: true,
+      formatName: fmt,
+      durationSec: Number.isFinite(durationSec) ? Math.floor(durationSec) : 0,
+      videoCodec: vCodec || 'unknown',
+      audioCodec: aCodec || 'unknown',
+      width: Number(video?.width || 0),
+      height: Number(video?.height || 0),
+      audioTracks: audioTracks.map((a, idx) => ({
+        index: idx,
+        codec: a.codec_name || 'audio',
+        lang: a.tags?.language || 'und',
+        title: a.tags?.title || `Track ${idx + 1}`,
+      })),
+      copyableVideo,
+      needsRemux,
+    };
+    probeCache.set(absUrl, { at: Date.now(), info });
+    return info;
+  } catch {
+    return {
+      available: true,
+      needsRemux: /\.(mkv|avi|flv|wmv)(\?|$)/i.test(absUrl),
+      copyableVideo: true,
+      durationSec: 0,
+    };
+  }
+}
+
+async function stopSession(sessionId) {
+  const sess = activeSessions.get(sessionId);
+  if (!sess) return;
+  activeSessions.delete(sessionId);
+  sess.killed = true;
+  try {
+    sess.proc?.kill('SIGKILL');
+  } catch {
+    // already exited
+  }
+  await fs.rm(sess.dir, { recursive: true, force: true }).catch(() => {});
+}
+
+// Reap idle VLC ffmpeg sessions periodically
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, s] of activeSessions.entries()) {
+    if (now - s.lastTouch > IDLE_TIMEOUT_MS) {
+      void stopSession(id);
+    }
+  }
+}, 15_000).unref();
+
+const cleanupAll = () => {
+  for (const s of activeSessions.values()) {
+    try {
+      s.proc?.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+};
+process.once('exit', cleanupAll);
+
+async function waitForFile(filePath, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const st = await fs.stat(filePath);
+      if (st.size > 0) return true;
+    } catch {
+      // not written yet
+    }
+    await new Promise((r) => setTimeout(r, 65));
+  }
+  return false;
+}
+
+export async function startVlcRemuxSession({
+  streamUrl,
+  headersJson = null,
+  startSec = 0,
+  forceTranscode = false,
+  audioIndex = 0,
+}) {
+  const { ffmpeg } = await findFfmpegBins();
+  if (!ffmpeg) {
+    throw new Error('FFmpeg binary not available for VLC live remux');
+  }
+
+  const unpacked = unpackProxyTarget(streamUrl);
+  const absUrl = unpacked.url || streamUrl;
+  if (!isAllowedPublicUrl(absUrl)) {
+    throw new Error('Invalid or disallowed stream URL for VLC remux');
+  }
+
+  const customHeaders = headersJson || unpacked.headers || {};
+  const probe = await inspectMediaStream(absUrl, customHeaders).catch(() => ({
+    copyableVideo: true,
+    durationSec: 0,
+    videoCodec: 'h264',
+  }));
+
+  // Enforce session cap cleanly
+  while (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
+    const oldest = activeSessions.keys().next().value;
+    await stopSession(oldest);
+  }
+
+  await fs.mkdir(VLC_CACHE_DIR, { recursive: true });
+  const id = `vlc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const dir = path.join(VLC_CACHE_DIR, id);
+  await fs.mkdir(dir, { recursive: true });
+
+  const playlistPath = path.join(dir, 'index.m3u8');
+  const segPattern = path.join(dir, 'seg_%05d.ts');
+
+  const canCopy = !forceTranscode && probe.videoCodec !== 'hevc' && probe.videoCodec !== 'h265' && probe.copyableVideo !== false;
+  const vCodecArgs = canCopy
+    ? ['-c:v', 'copy']
+    : ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '22', '-pix_fmt', 'yuv420p'];
+
+  const seekSec = Math.max(0, Math.floor(Number(startSec) || 0));
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-headers',
+    buildFfmpegHeadersArg(customHeaders),
+    '-rw_timeout',
+    '8000000',
+    '-reconnect',
+    '1',
+    '-reconnect_streamed',
+    '1',
+    '-reconnect_delay_max',
+    '3',
+    '-fflags',
+    '+genpts+discardcorrupt+nobuffer',
+    '-analyzeduration',
+    '1200000',
+    '-probesize',
+    '1000000',
+    ...(seekSec > 0 ? ['-ss', String(seekSec)] : []),
+    '-i',
+    absUrl,
+    '-map',
+    '0:v:0?',
+    '-map',
+    `0:a:${Math.max(0, Number(audioIndex) || 0)}?`,
+    ...vCodecArgs,
+    '-c:a',
+    'aac',
+    '-ac',
+    '2',
+    '-b:a',
+    '192k',
+    '-sn',
+    '-f',
+    'hls',
+    '-hls_time',
+    '2',
+    '-hls_list_size',
+    '0',
+    '-hls_flags',
+    'append_list+independent_segments+temp_file',
+    '-hls_segment_filename',
+    segPattern,
+    playlistPath,
+  ];
+
+  const proc = spawn(ffmpeg, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const stderrLines = [];
+  proc.stderr?.on('data', (chunk) => {
+    stderrLines.push(chunk.toString('utf8').trim());
+    if (stderrLines.length > 10) stderrLines.shift();
+  });
+
+  const session = {
+    id,
+    dir,
+    proc,
+    rawUrl: absUrl,
+    durationSec: probe.durationSec || 0,
+    startSec: seekSec,
+    videoCodec: canCopy ? probe.videoCodec || 'copy' : 'h264 (transcode)',
+    audioCodec: 'aac',
+    width: probe.width || 0,
+    height: probe.height || 0,
+    audioTracks: probe.audioTracks || [],
+    lastTouch: Date.now(),
+    killed: false,
+  };
+  activeSessions.set(id, session);
+
+  proc.on('exit', () => {
+    session.exited = true;
+  });
+
+  // Wait until at least first 2-sec segment & playlist appear on disk (~400-900ms!)
+  const firstSegReady = await waitForFile(path.join(dir, 'seg_00000.ts'), 8500);
+  const playlistReady = firstSegReady && (await waitForFile(playlistPath, 2000));
+  if (!playlistReady) {
+    const errMsg = stderrLines.join(' | ') || 'VLC remux failed to initialize stream';
+    await stopSession(id);
+    throw new Error(errMsg);
+  }
+
+  return {
+    sessionId: id,
+    playlistUrl: `/api/vlc/hls/${id}/index.m3u8`,
+    durationSec: session.durationSec,
+    startSec: seekSec,
+    videoCodec: session.videoCodec,
+    audioCodec: session.audioCodec,
+    width: session.width,
+    height: session.height,
+    audioTracks: session.audioTracks,
+  };
+}
+
+export async function handleVlcAssetRequest(sessionId, filename, res) {
+  const sess = activeSessions.get(sessionId);
+  if (!sess || sess.killed) {
+    res.status(404).send('VLC session expired');
+    return;
+  }
+  sess.lastTouch = Date.now();
+
+  if (!/^[a-zA-Z0-9._-]+$/.test(filename)) {
+    res.status(400).send('Invalid segment name');
+    return;
+  }
+  const filePath = path.join(sess.dir, filename);
+
+  // Wait briefly if player requested seg_N slightly before ffmpeg finished writing it
+  if (!(await waitForFile(filePath, 6000))) {
+    res.status(404).send('Segment unavailable');
+    return;
+  }
+
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  if (filename.endsWith('.m3u8')) {
+    const txt = await fs.readFile(filePath, 'utf8');
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(txt);
+    return;
+  }
+  res.setHeader('Content-Type', 'video/mp2t');
+  res.setHeader('Cache-Control', 'public, max-age=120');
+  const buf = await fs.readFile(filePath);
+  res.send(buf);
+}
+
+export async function closeVlcSession(sessionId) {
+  await stopSession(sessionId);
+}

@@ -1,0 +1,1090 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { Agent, fetch as undiciFetch } from 'undici';
+import { DATA_DIR, isAllowedAddon, isAllowedExtension, isAllowedNuvioScraper, loadState } from './storage.mjs';
+import { invokeSkyPlugin } from './skyJsEngine.mjs';
+import { runNuvioScraper } from './nuvioEngine.mjs';
+import {
+  encodeBase64UrlJson,
+  isAllowedPublicUrl,
+  prewarmStreamUrl,
+  resolveMagicStreamUrl,
+  unpackProxyTarget,
+} from './proxy.mjs';
+
+const STATS_FILE = path.join(DATA_DIR, 'provider-stats.json');
+const DEFAULT_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const probePool = new Agent({
+  connections: 48,
+  pipelining: 1,
+  keepAliveTimeout: 30_000,
+  connect: { timeout: 3500 },
+});
+
+const LANG_MATCHERS = [
+  ['English', /\b(english|eng)\b/i],
+  ['Hindi', /\b(hindi|hin)\b/i],
+  ['Tamil', /\b(tamil|tam)\b/i],
+  ['Telugu', /\b(telugu|tel)\b/i],
+  ['Malayalam', /\b(malayalam|mal)\b/i],
+  ['Kannada', /\b(kannada|kan)\b/i],
+  ['Bengali', /\b(bengali|ben)\b/i],
+  ['Punjabi', /\b(punjabi|pun)\b/i],
+  ['Japanese', /\b(japanese|jap|jpn)\b/i],
+  ['Korean', /\b(korean|kor)\b/i],
+  ['Spanish', /\b(spanish|esp|latino|castellano)\b/i],
+  ['French', /\b(french|fre|vf|vostfr)\b/i],
+  ['German', /\b(german|ger|deutsch)\b/i],
+  ['Italian', /\b(italian|ita)\b/i],
+  ['Portuguese', /\b(portuguese|por|dublado)\b/i],
+  ['Arabic', /\b(arabic|arab|ara)\b/i],
+  ['Indonesian', /\b(indonesian|indo|sub[\s._-]*indo)\b/i],
+  ['Turkish', /\b(turkish|tur)\b/i],
+  ['Russian', /\b(russian|rus)\b/i],
+];
+
+export function detectStreamLanguages(stream) {
+  const hay = [
+    stream?.source,
+    stream?.quality,
+    stream?.description,
+    stream?.provider,
+    stream?.rawUrl,
+    stream?.url,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const languages = [];
+  for (const [label, re] of LANG_MATCHERS) {
+    if (re.test(hay) && !languages.includes(label)) {
+      languages.push(label);
+    }
+  }
+
+  const explicitDual = /\b(dual[\s._-]*audio|multi[\s._-]*audio|dual\s*lang|multi\s*lang|multi\s*dub|hin[\s._+&/-]+eng|eng[\s._+&/-]+hin)\b/i.test(
+    hay,
+  );
+  const isDualAudio = explicitDual || languages.length >= 2;
+
+  return { languages, isDualAudio };
+}
+
+// Priority Wave-1 empirically verified zero-lock fast scrapers & extensions
+const PRIORITY_NUVIO_IDS = [
+  'bingr',
+  'thugtv',
+  '7movies',
+  'movy',
+  'papadustream',
+  'einthusan',
+  'castle',
+  'movienerds',
+  'cinebros',
+  'ds-fusion-movies',
+  'catflix',
+  'uhdmovies',
+  'vidlink',
+  '4khdhub',
+  'vidrock',
+  'vidfast',
+  'vixsrc',
+  'videasy',
+  'vidsrc',
+  'yflix',
+  'mapple',
+  'xpass',
+  'moviesdrive',
+  'hdhub4u',
+  'hianime',
+  'animepahe',
+  'anizone',
+  'netmirror',
+  'moviesmod',
+  'dahmermovies',
+  'moviebox',
+];
+
+const PRIORITY_SKY_PACKAGES = [
+  'com.igris.repo.mplayer',
+  'com.kaleo.castletv',
+  'com.rivestream.plugin',
+  'com.netmirror.skystream',
+  'com.igris.repo.anilight',
+  'com.cinehd.skystream',
+  'dev.akash.stars.hdhub4u',
+  'com.igris.repo.castletv',
+  'dev.akash.stars.4khd',
+  'dev.akash.stars.moviesdrive',
+  'dev.cinehole.archive',
+  'dev.cinehole.showcase',
+  'com.vidbox.plugin',
+  'com.cinezo.skystream',
+  'com.hicine.skystream',
+  'com.zxcstream.skystream',
+  'com.bingr.skystream',
+  'com.cinejoy.skystream',
+  'com.screenscape.skystream',
+  'com.zenix.skystream',
+  'com.igris.repo.hianime',
+  'com.igris.repo.animesky',
+  'com.arranoust.anizone',
+  'com.igris.repo.anisuge',
+];
+
+const NON_GLOBAL_REPOS = new Set([
+  'Arabic Nuvio | الإضافات العربية الشاملة',
+  'PT Nuvio Türkçe',
+  'Nuvio SubIndo Providers',
+  'UK-Providers-Nuvio',
+  'BDIX Providers',
+]);
+
+// Plugins that accept {"type":"movie"|"tv","id":tmdbId,"title":...} directly in load()
+const TMDB_JSON_SKY_PACKAGES = new Set([
+  'com.rivestream.plugin',
+  'com.cinehd.skystream',
+  'com.vidbox.plugin',
+  'com.cinezo.skystream',
+  'com.bingr.skystream',
+  'com.cinejoy.skystream',
+  'com.cinefreak.skystream',
+  'com.fmoviess.skystream',
+  'com.histream.skystream',
+  'com.nxsha.skystream',
+  'com.play4u.skystream',
+  'com.screenscape.skystream',
+  'com.zenix.skystream',
+  'com.zxcstream.skystream',
+]);
+
+// Bounded in-memory caches
+function createTtlCache(maxEntries, ttlMs) {
+  const map = new Map();
+  return {
+    get(key) {
+      const entry = map.get(key);
+      if (!entry) return null;
+      if (Date.now() - entry.at > ttlMs) {
+        map.delete(key);
+        return null;
+      }
+      map.delete(key);
+      map.set(key, entry);
+      return entry.val;
+    },
+    set(key, val) {
+      map.delete(key);
+      while (map.size >= maxEntries) map.delete(map.keys().next().value);
+      map.set(key, { at: Date.now(), val });
+    },
+    size() {
+      return map.size;
+    },
+  };
+}
+
+export const streamResultCache = createTtlCache(120, 5 * 60_000);
+export const searchResultCache = createTtlCache(100, 3 * 60_000);
+export const genericHttpCache = createTtlCache(250, 4 * 60_000);
+
+// Adaptive telemetry for provider latency & reliability
+let statsLoaded = false;
+let providerStats = {};
+let saveTimer = null;
+
+async function ensureStatsLoaded() {
+  if (statsLoaded) return providerStats;
+  statsLoaded = true;
+  try {
+    const raw = await fs.readFile(STATS_FILE, 'utf8');
+    providerStats = JSON.parse(raw) || {};
+  } catch {
+    providerStats = {};
+  }
+  return providerStats;
+}
+
+function scheduleStatsFlush() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(async () => {
+    saveTimer = null;
+    try {
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      await fs.writeFile(STATS_FILE, JSON.stringify(providerStats, null, 2), 'utf8');
+    } catch {
+      // Ignore stats persistence errors
+    }
+  }, 1500);
+}
+
+export async function recordProviderStat(providerKey, { ok, latencyMs, streamCount = 0, bestStreamMs = null }) {
+  await ensureStatsLoaded();
+  const prev = providerStats[providerKey] || {
+    avgMs: 2500,
+    bestStreamMs: 9999,
+    okCount: 0,
+    zeroCount: 0,
+    failCount: 0,
+    consecutiveFails: 0,
+    lastHitAt: 0,
+    lastFailAt: 0,
+  };
+  const now = Date.now();
+  const clampedMs = Math.max(20, Math.min(latencyMs || 4000, 12000));
+  if (ok && streamCount > 0) {
+    prev.okCount += 1;
+    prev.zeroCount = 0;
+    prev.consecutiveFails = 0;
+    prev.lastHitAt = now;
+    prev.avgMs = Math.round(prev.avgMs * 0.55 + clampedMs * 0.45);
+    if (bestStreamMs && bestStreamMs > 0) {
+      prev.bestStreamMs = Math.round((prev.bestStreamMs === 9999 ? bestStreamMs : prev.bestStreamMs * 0.5 + bestStreamMs * 0.5));
+    }
+  } else if (ok) {
+    prev.zeroCount = (prev.zeroCount || 0) + 1;
+    prev.avgMs = Math.round(prev.avgMs * 0.7 + clampedMs * 0.3);
+  } else {
+    prev.failCount += 1;
+    prev.consecutiveFails += 1;
+    prev.lastFailAt = now;
+  }
+  providerStats[providerKey] = prev;
+  scheduleStatsFlush();
+}
+
+function isCoolingDown(providerKey) {
+  const st = providerStats[providerKey];
+  if (!st) return false;
+  if (st.consecutiveFails >= 4 && Date.now() - st.lastFailAt < 3 * 60_000) {
+    return true;
+  }
+  return false;
+}
+
+export function getProviderPriorityScore(providerKey, defaultTierIndex = 999) {
+  const st = providerStats[providerKey];
+  let score = defaultTierIndex < 999 ? 1400 - defaultTierIndex * 24 : 180;
+  if (st) {
+    if (st.okCount > 0) score += 140 + Math.min(st.okCount * 55, 500);
+    score -= Math.min((st.zeroCount || 0) * 45, 450);
+    score -= Math.min(st.consecutiveFails * 130, 650);
+    score += Math.max(0, 350 - Math.round(st.avgMs / 10));
+    if (st.bestStreamMs < 2000) score += Math.max(0, 280 - Math.round(st.bestStreamMs / 4));
+  }
+  return score;
+}
+
+export async function getAllProviderMetrics() {
+  await ensureStatsLoaded();
+  return providerStats;
+}
+
+function parseQualityScore(qStr = '', sourceStr = '') {
+  const txt = `${qStr} ${sourceStr}`.toLowerCase();
+  if (/2160p|4k|uhd/.test(txt)) return 400;
+  if (/1080p|fhd/.test(txt)) return 310;
+  if (/720p|hd/.test(txt)) return 220;
+  if (/480p|sd/.test(txt)) return 120;
+  return 180;
+}
+
+export function rankStreamsList(streams) {
+  return [...streams].sort((a, b) => {
+    const av = a.verified ? 1 : 0;
+    const bv = b.verified ? 1 : 0;
+    if (av !== bv) return bv - av;
+
+    // Fast latency beats ultra-slow 4K; balance speed + quality cleanly
+    const aSpeed = a.latencyMs ?? 3000;
+    const bSpeed = b.latencyMs ?? 3000;
+    const aQual = parseQualityScore(a.quality, a.source);
+    const bQual = parseQualityScore(b.quality, b.source);
+
+    // Penalty: every 200ms costs 32 points; native .m3u8 / .mp4 starts fastest with zero wait
+    const aRaw = `${a.rawUrl || a.url} ${a.source || ''}`;
+    const bRaw = `${b.rawUrl || b.url} ${b.source || ''}`;
+    const formatBonus = (txt) =>
+      /\.m3u8(\?|$)/i.test(txt) ? 45 : /\.mp4(\?|$)/i.test(txt) ? 25 : /\.(mkv|avi)(\?|$)/i.test(txt) ? -25 : 0;
+    const aScore = aQual - aSpeed * 0.16 + formatBonus(aRaw);
+    const bScore = bQual - bSpeed * 0.16 + formatBonus(bRaw);
+    return bScore - aScore;
+  });
+}
+
+async function probeSingleStream(stream) {
+  const targetInfo = unpackProxyTarget(stream.url);
+  const absUrl = targetInfo.url || stream.rawUrl || stream.url;
+  if (!absUrl || absUrl.startsWith('/api/inline-m3u8/')) {
+    return {
+      ...stream,
+      verified: true,
+      latencyMs: 5,
+      speedLabel: '⚡ Instant',
+    };
+  }
+  if (!isAllowedPublicUrl(absUrl)) return null;
+
+  const headers = {
+    'User-Agent': DEFAULT_UA,
+    ...(stream.headers || targetInfo.headers || {}),
+    Range: 'bytes=0-32767',
+  };
+  const t0 = Date.now();
+  try {
+    const res = await undiciFetch(absUrl, {
+      dispatcher: probePool,
+      method: 'GET',
+      headers,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(1600),
+    });
+    const latencyMs = Date.now() - t0;
+    if (res.status >= 400) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    // Peek tiny prefix to eliminate HTML error pages masking as video
+    const reader = res.body?.getReader?.();
+    let sample = Buffer.alloc(0);
+    if (reader) {
+      const { value } = await reader.read().catch(() => ({ value: null }));
+      await reader.cancel().catch(() => {});
+      if (value) sample = Buffer.from(value).subarray(0, 256);
+    }
+    const textHead = sample.toString('utf8').trimStart();
+    if (
+      ct.includes('text/html') &&
+      !/#EXTM3U/i.test(textHead)
+    ) {
+      return null;
+    }
+    if (/^(<!doctype html|<html)/i.test(textHead)) {
+      return null;
+    }
+
+    const isHls =
+      ct.includes('mpegurl') ||
+      /\.m3u8(\?|$)/i.test(res.url || absUrl) ||
+      textHead.startsWith('#EXTM3U');
+
+    // Always route through /api/proxy so CORS, headers & RAM lookahead apply
+    const finalHeaders = stream.headers || targetInfo.headers || null;
+    const proxiedUrl = stream.url.startsWith('/api/')
+      ? stream.url
+      : resolveMagicStreamUrl(absUrl, finalHeaders);
+    const langMeta = detectStreamLanguages({ ...stream, rawUrl: absUrl });
+
+    const normalizedSubs = Array.isArray(stream.subtitles)
+      ? stream.subtitles
+          .map((sub, i) => {
+            if (!sub || typeof sub !== 'object') return null;
+            const u = String(sub.url || sub.file || sub.src || sub.link || '').trim();
+            if (!u) return null;
+            return {
+              id: String(sub.id || `sub_${i}`),
+              url: u,
+              lang: String(sub.lang || sub.language || 'en'),
+              label: String(sub.label || sub.name || sub.lang || `Subtitle ${i + 1}`),
+            };
+          })
+          .filter(Boolean)
+      : undefined;
+
+    return {
+      ...stream,
+      url: proxiedUrl,
+      rawUrl: absUrl,
+      subtitles: normalizedSubs,
+      isHls,
+      languages: stream.languages?.length ? stream.languages : langMeta.languages,
+      isDualAudio: Boolean(stream.isDualAudio || langMeta.isDualAudio),
+      verified: true,
+      latencyMs,
+      speedLabel:
+        latencyMs <= 300
+          ? `⚡ ${latencyMs}ms`
+          : latencyMs <= 800
+            ? `${latencyMs}ms`
+            : `${(latencyMs / 1000).toFixed(1)}s`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function probeStreamsBatch(streams, concurrency = 10) {
+  if (!Array.isArray(streams) || streams.length === 0) return [];
+  const results = new Array(streams.length).fill(null);
+  let idx = 0;
+  const workers = Array.from({ length: Math.min(concurrency, streams.length) }, async () => {
+    while (idx < streams.length) {
+      const i = idx++;
+      results[i] = await probeSingleStream(streams[i]);
+    }
+  });
+  await Promise.all(workers);
+  return rankStreamsList(results.filter(Boolean));
+}
+
+export async function ensureMediaIds({ title, imdbId, tmdbId, type }) {
+  const out = {
+    title: String(title || '').trim(),
+    imdbId: imdbId ? String(imdbId) : '',
+    tmdbId: tmdbId ? String(tmdbId) : '',
+    year: undefined,
+    type: type === 'series' || type === 'tv' ? 'series' : type === 'anime' ? 'anime' : 'movie',
+  };
+  if (out.tmdbId && out.imdbId) return out;
+
+  const cType = out.type === 'series' || out.type === 'anime' ? 'series' : 'movie';
+  try {
+    if (out.imdbId && out.imdbId.startsWith('tt') && !out.tmdbId) {
+      const cacheKey = `cm_meta:${cType}:${out.imdbId}`;
+      let meta = genericHttpCache.get(cacheKey);
+      if (!meta) {
+        const res = await undiciFetch(`https://v3-cinemeta.strem.io/meta/${cType}/${encodeURIComponent(out.imdbId)}.json`, {
+          dispatcher: probePool,
+          signal: AbortSignal.timeout(2500),
+        });
+        if (res.ok) {
+          const j = await res.json();
+          meta = j.meta;
+          if (meta) genericHttpCache.set(cacheKey, meta);
+        }
+      }
+      if (meta?.moviedb_id) out.tmdbId = String(meta.moviedb_id);
+      if (!out.title && meta?.name) out.title = meta.name;
+      if (meta?.year) out.year = parseInt(String(meta.year).slice(0, 4), 10);
+    } else if (!out.imdbId && out.title) {
+      const cacheKey = `cm_search:${cType}:${out.title.toLowerCase()}`;
+      let first = genericHttpCache.get(cacheKey);
+      if (!first) {
+        const res = await undiciFetch(
+          `https://v3-cinemeta.strem.io/catalog/${cType}/top/search=${encodeURIComponent(out.title)}.json`,
+          { dispatcher: probePool, signal: AbortSignal.timeout(2500) },
+        );
+        if (res.ok) {
+          const j = await res.json();
+          first = (j.metas || [])[0];
+          if (first) genericHttpCache.set(cacheKey, first);
+        }
+      }
+      if (first?.imdb_id || first?.id) {
+        out.imdbId = first.imdb_id || first.id;
+        return ensureMediaIds(out);
+      }
+    }
+  } catch {
+    // Non-fatal ID enrichment
+  }
+  return out;
+}
+
+function normalizeSkyStreamList(rawStreams, plugin) {
+  if (!Array.isArray(rawStreams)) return [];
+  return rawStreams
+    .filter((s) => s && s.url && !String(s.url).startsWith('magnet:'))
+    .map((s) => ({
+      url: resolveMagicStreamUrl(String(s.url), s.headers || null),
+      rawUrl: String(s.rawUrl || s.url),
+      source: s.source || plugin.name,
+      quality: s.quality || 'Auto',
+      headers: s.headers || null,
+      subtitles: Array.isArray(s.subtitles) ? s.subtitles : [],
+      provider: plugin.name,
+      providerKey: `sky:${plugin.packageName}`,
+    }));
+}
+
+function scoreTitleMatch(candidateTitle, targetTitle) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+  const a = norm(candidateTitle);
+  const b = norm(targetTitle);
+  if (!a || !b) return 0;
+  if (a === b) return 100;
+  if (a.startsWith(b) || b.startsWith(a)) return 80;
+  if (a.includes(b)) return 60;
+  return 20;
+}
+
+async function runSingleSkyStreamLookup(plugin, media, season, episode, prefsMap) {
+  const t0 = Date.now();
+  const key = `sky:${plugin.packageName}`;
+  const prefs = prefsMap?.[plugin.packageName] || {};
+  try {
+    const mediaType = media.type === 'series' || media.type === 'anime' ? 'tv' : 'movie';
+    let loaded = null;
+
+    // Fast path: TMDB JSON plugins skip redundant search round-trip when tmdbId is known!
+    if (TMDB_JSON_SKY_PACKAGES.has(plugin.packageName) && media.tmdbId && /^\d+$/.test(media.tmdbId)) {
+      const directPayload = JSON.stringify({
+        type: mediaType,
+        id: Number(media.tmdbId),
+        title: media.title,
+      });
+      loaded = await invokeSkyPlugin(plugin, 'load', [directPayload], null, { timeoutMs: 3600, preferences: prefs }).catch(() => null);
+    }
+
+    if (!loaded) {
+      const hits = await invokeSkyPlugin(plugin, 'search', [media.title], null, { timeoutMs: 3200, preferences: prefs });
+      if (!Array.isArray(hits) || hits.length === 0) {
+        await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: 0 });
+        return [];
+      }
+      hits.sort((a, b) => scoreTitleMatch(b.title, media.title) - scoreTitleMatch(a.title, media.title));
+      const bestHit = hits[0];
+      loaded = await invokeSkyPlugin(plugin, 'load', [bestHit.url], null, { timeoutMs: 3600, preferences: prefs }).catch(() => null);
+      if (!loaded) {
+        const direct = await invokeSkyPlugin(plugin, 'loadStreams', [bestHit.url], null, { timeoutMs: 3800, preferences: prefs }).catch(() => []);
+        const list = normalizeSkyStreamList(direct, plugin);
+        await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: list.length });
+        return list;
+      }
+    }
+
+    if (Array.isArray(loaded.streams) && loaded.streams.length > 0) {
+      const list = normalizeSkyStreamList(loaded.streams, plugin);
+      await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: list.length });
+      return list;
+    }
+
+    const eps = Array.isArray(loaded.episodes) ? loaded.episodes : [];
+    const targetEp =
+      season && episode
+        ? eps.find((e) => Number(e.season) === Number(season) && Number(e.episode) === Number(episode)) || eps[0]
+        : eps[0];
+    if (!targetEp?.url) {
+      await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: 0 });
+      return [];
+    }
+
+    if (Array.isArray(targetEp.streams) && targetEp.streams.length > 0) {
+      const list = normalizeSkyStreamList(targetEp.streams, plugin);
+      await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: list.length });
+      return list;
+    }
+
+    const finalStreams = await invokeSkyPlugin(plugin, 'loadStreams', [targetEp.url], null, { timeoutMs: 3800, preferences: prefs });
+    const list = normalizeSkyStreamList(finalStreams, plugin);
+    await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: list.length });
+    return list;
+  } catch {
+    await recordProviderStat(key, { ok: false, latencyMs: Date.now() - t0, streamCount: 0 });
+    return [];
+  }
+}
+
+async function runSingleStremioStreamLookup(addon, media, season, episode) {
+  const t0 = Date.now();
+  const key = `stremio:${addon.id}`;
+  const stremioType = media.type === 'series' ? 'series' : 'movie';
+  const baseUrl = addon.manifestUrl.replace(/\/manifest\.json$/i, '');
+  let id = media.imdbId || (media.tmdbId ? `tmdb:${media.tmdbId}` : '');
+  if (!id) return [];
+  if (stremioType === 'series' && season && episode) {
+    id = `${id}:${season}:${episode}`;
+  }
+
+  try {
+    const res = await undiciFetch(`${baseUrl}/stream/${encodeURIComponent(stremioType)}/${encodeURIComponent(id)}.json`, {
+      dispatcher: probePool,
+      signal: AbortSignal.timeout(4500),
+      headers: { 'User-Agent': 'CineHole/1.0' },
+    });
+    if (!res.ok) {
+      await recordProviderStat(key, { ok: false, latencyMs: Date.now() - t0 });
+      return [];
+    }
+    const data = await res.json();
+    // Filter out torrent-only infoHash items that cannot stream natively without a debrid service
+    const playable = (data.streams || [])
+      .filter((s) => s.url && /^https?:\/\//i.test(s.url))
+      .map((s) => {
+        const hdrs = s.behaviorHints?.proxyHeaders?.request || null;
+        return {
+          url: resolveMagicStreamUrl(s.url, hdrs),
+          rawUrl: s.url,
+          source: s.name || s.title || addon.name,
+          description: s.description || s.title || '',
+          quality: /2160|4k/i.test(`${s.name}${s.title}`) ? '4K' : /1080/i.test(`${s.name}${s.title}`) ? '1080p' : /720/i.test(`${s.name}${s.title}`) ? '720p' : 'Auto',
+          headers: hdrs,
+          subtitles: Array.isArray(s.subtitles) ? s.subtitles : [],
+          provider: addon.name,
+          providerKey: key,
+        };
+      });
+    await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: playable.length });
+    return playable;
+  } catch {
+    await recordProviderStat(key, { ok: false, latencyMs: Date.now() - t0 });
+    return [];
+  }
+}
+
+function buildStreamCacheKey({ tmdbId, imdbId, title, type, season, episode }) {
+  return `streams:${type}:${imdbId || tmdbId || title}:${season || 0}:${episode || 0}`;
+}
+
+export async function runFastStreamsEngine(params, onEvent = () => {}, signal = null) {
+  await ensureStatsLoaded();
+  const state = await loadState();
+  const enriched = await ensureMediaIds(params);
+  const season = params.season ? Number(params.season) : undefined;
+  const episode = params.episode ? Number(params.episode) : undefined;
+  const tmdbKey = params.tmdbKey || state.settings?.tmdbApiKey || '';
+
+  const cacheKey = buildStreamCacheKey({ ...enriched, season, episode });
+  const cached = streamResultCache.get(cacheKey);
+  if (cached && cached.length > 0) {
+    void prewarmStreamUrl(cached[0].url, cached[0].headers);
+    onEvent({ type: 'meta', media: enriched });
+    onEvent({ type: 'streams', streams: cached, cached: true });
+    onEvent({ type: 'done', total: cached.length, cached: true });
+    return { media: enriched, streams: cached, cached: true };
+  }
+
+  onEvent({ type: 'meta', media: enriched });
+
+  // Gather ALL enabled Movie/TV/Anime providers sorted by God-Speed score
+  const tasks = [];
+
+  // 1. Nuvio Scrapers (fast HTTP direct extractors)
+  if (enriched.tmdbId) {
+    const nuvioType = enriched.type === 'series' ? 'tv' : enriched.type === 'anime' ? 'tv' : 'movie';
+    const eligibleNuvio = (state.nuvioPlugins || []).filter((p) => {
+      if (p.enabled === false) return false;
+      if (!isAllowedNuvioScraper(p)) return false;
+      if (isCoolingDown(`nuvio:${p.id}`)) return false;
+      if (/^hans-(?:[3-9]|\d{2})$/.test(p.id)) return false;
+      const inPriority = PRIORITY_NUVIO_IDS.includes(p.id);
+      if (!inPriority && NON_GLOBAL_REPOS.has(p.repoName || '')) return false;
+      const types = p.supportedTypes || ['movie', 'tv'];
+      if (enriched.type === 'movie') return types.includes('movie');
+      return types.includes('tv') || types.includes('series') || types.includes('anime');
+    });
+
+    for (const p of eligibleNuvio) {
+      const idx = PRIORITY_NUVIO_IDS.indexOf(p.id);
+      const priority = getProviderPriorityScore(`nuvio:${p.id}`, idx === -1 ? 999 : idx);
+      tasks.push({
+        key: `nuvio:${p.id}`,
+        name: p.name,
+        priority,
+        run: async () => {
+          const t0 = Date.now();
+          try {
+            const list = await runNuvioScraper({
+              scraperId: p.id,
+              scraperName: p.name,
+              tmdbId: enriched.tmdbId,
+              mediaType: nuvioType,
+              season,
+              episode,
+              settings: p.settings || {},
+              tmdbKey,
+              metaHint: { ...enriched, description: params.description },
+              timeoutMs: 4200,
+            });
+            const formatted = list.map((s) => ({ ...s, providerKey: `nuvio:${p.id}` }));
+            await recordProviderStat(`nuvio:${p.id}`, { ok: true, latencyMs: Date.now() - t0, streamCount: formatted.length });
+            return formatted;
+          } catch {
+            await recordProviderStat(`nuvio:${p.id}`, { ok: false, latencyMs: Date.now() - t0 });
+            return [];
+          }
+        },
+      });
+    }
+  }
+
+  // 2. SkyStream Extensions (priority top 18 + anime filter if anime)
+  const skyList = (state.extensions || [])
+    .filter((e) => e.enabled !== false && isAllowedExtension(e) && e.packageName !== 'dev.cinehole.showcase' && !isCoolingDown(`sky:${e.packageName}`));
+
+  for (const ext of skyList) {
+    const idx = PRIORITY_SKY_PACKAGES.indexOf(ext.packageName);
+    const cats = (ext.categories || []).map((c) => String(c).toLowerCase());
+    const isAnimeOnly = cats.length > 0 && cats.every((c) => c.includes('anime'));
+    if (enriched.type !== 'anime' && isAnimeOnly) continue;
+    if (enriched.type === 'anime' && !isAnimeOnly && idx === -1) continue;
+
+    const priority = getProviderPriorityScore(`sky:${ext.packageName}`, idx === -1 ? 999 : idx);
+    tasks.push({
+      key: `sky:${ext.packageName}`,
+      name: ext.name,
+      priority,
+      run: () => runSingleSkyStreamLookup(ext, enriched, season, episode, state.pluginPreferences),
+    });
+  }
+
+  // 3. Stremio HTTP-stream add-ons
+  const streamAddons = (state.addons || []).filter((a) => {
+    if (a.enabled === false || !isAllowedAddon(a)) return false;
+    return (a.resources || []).some((r) => (typeof r === 'string' ? r === 'stream' : r?.name === 'stream'));
+  });
+  for (const addon of streamAddons.slice(0, 6)) {
+    tasks.push({
+      key: `stremio:${addon.id}`,
+      name: addon.name,
+      priority: getProviderPriorityScore(`stremio:${addon.id}`, 10),
+      run: () => runSingleStremioStreamLookup(addon, enriched, season, episode),
+    });
+  }
+
+  // Sort ALL tasks strictly by God-Speed Priority descending!
+  tasks.sort((a, b) => b.priority - a.priority);
+
+  // Execute Wave 1 (top 18 fastest working tasks with strict 5.2s hard cap) then Wave 2 if needed
+  const wave1 = tasks.slice(0, 18);
+  const wave2 = tasks.slice(18, 34);
+
+  const seenUrls = new Set();
+  let accumulated = [];
+  let prewarmedTopUrl = '';
+
+  const processBatch = async (rawList) => {
+    if (!rawList || rawList.length === 0 || signal?.aborted) return;
+    const unique = [];
+    for (const s of rawList) {
+      const k = s.rawUrl || s.url;
+      if (!k || seenUrls.has(k)) continue;
+      seenUrls.add(k);
+      unique.push(s);
+    }
+    if (unique.length === 0) return;
+
+    const probed = await probeStreamsBatch(unique.slice(0, 8), 8);
+    if (probed.length === 0 || signal?.aborted) return;
+
+    const fastest = probed[0];
+    if (fastest?.providerKey) {
+      void recordProviderStat(fastest.providerKey, {
+        ok: true,
+        latencyMs: fastest.latencyMs,
+        streamCount: probed.length,
+        bestStreamMs: fastest.latencyMs,
+      });
+    }
+
+    accumulated = rankStreamsList([...accumulated, ...probed]);
+
+    // Immediately pre-warm top verified fast stream into RAM so Play starts with 0 buffering!
+    if (accumulated[0] && accumulated[0].url !== prewarmedTopUrl) {
+      prewarmedTopUrl = accumulated[0].url;
+      void prewarmStreamUrl(accumulated[0].url, accumulated[0].headers);
+    }
+
+    onEvent({ type: 'streams', streams: accumulated });
+  };
+
+  const runBounded = (list, capMs) =>
+    Promise.race([
+      Promise.allSettled(
+        list.map(async (t) => {
+          if (signal?.aborted) return;
+          const raw = await Promise.race([
+            t.run(),
+            new Promise((r) => setTimeout(() => r([]), capMs - 300)),
+          ]);
+          await processBatch(raw);
+        }),
+      ),
+      new Promise((r) => setTimeout(r, capMs)),
+    ]);
+
+  // Launch Wave 1 concurrently
+  await runBounded(wave1, 5200);
+
+  // Only run Wave 2 if Wave 1 didn't hit at least 5 verified fast mirrors!
+  if (accumulated.length < 5 && wave2.length > 0 && !signal?.aborted) {
+    await runBounded(wave2, 4200);
+  }
+
+  if (accumulated.length > 0) {
+    streamResultCache.set(cacheKey, accumulated);
+  }
+  onEvent({ type: 'done', total: accumulated.length });
+  return { media: enriched, streams: accumulated };
+}
+
+export async function runFastSearchEngine(query, onEvent = () => {}, signal = null) {
+  await ensureStatsLoaded();
+  const clean = String(query || '').trim();
+  if (!clean) {
+    onEvent({ type: 'done', sections: [] });
+    return [];
+  }
+
+  const cached = searchResultCache.get(clean.toLowerCase());
+  if (cached) {
+    for (const sec of cached) onEvent({ type: 'section', section: sec });
+    onEvent({ type: 'done', sections: cached, cached: true });
+    return cached;
+  }
+
+  const yearMatch = clean.match(/\b(19\d{2}|20\d{2})\b/);
+  const targetYear = yearMatch ? Number(yearMatch[1]) : null;
+  const strippedQuery = yearMatch ? clean.replace(yearMatch[0], '').replace(/\s+/g, ' ').trim() : clean;
+  const titleQuery = strippedQuery.length >= 2 ? strippedQuery : clean;
+  const normText = (s) =>
+    String(s || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const normQuery = normText(titleQuery);
+  const queryTokens = normQuery.split(' ').filter((w) => w.length >= 2);
+
+  const scoreCatalogHit = (item, idx) => {
+    const title = normText(item.name || item.title || '');
+    const yr = Number(String(item.releaseInfo || item.year || '').slice(0, 4)) || 0;
+    let sc = Math.max(0, 260 - idx * 14);
+    if (title === normQuery) sc += 900;
+    else if (title.startsWith(normQuery)) sc += 320;
+    else if (title.includes(normQuery)) sc += 160;
+    else if (queryTokens.length > 0 && queryTokens.every((tok) => title.includes(tok))) sc += 140;
+    if (targetYear && yr) {
+      if (yr === targetYear) sc += 1200;
+      else if (Math.abs(yr - targetYear) <= 1) sc += 320;
+    }
+    if (item._qid === 'movie' || item._qid === 'tvSeries' || item._qid === 'tvMiniSeries') sc += 160;
+    else if (item._qid === 'short' || item._qid === 'video') sc -= 280;
+    if (item.poster) sc += 90;
+    return sc;
+  };
+
+  const state = await loadState();
+  const sections = [];
+
+  const emitSection = (section) => {
+    if (!section?.items?.length || signal?.aborted) return;
+    sections.push(section);
+    sections.sort((a, b) => b.priority - a.priority);
+    onEvent({ type: 'section', section, orderedSections: sections });
+  };
+
+  const tasks = [];
+
+  // Tier -1: Authoritative IMDb Suggestion API (~250ms, popularity-sorted exact hits + Amazon CDN posters)
+  tasks.push(
+    undiciFetch(`https://v3.sg.media-imdb.com/suggestion/x/${encodeURIComponent(titleQuery)}.json`, {
+      dispatcher: probePool,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(3500),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        const list = Array.isArray(j?.d) ? j.d : [];
+        const validQids = new Set(['movie', 'tvSeries', 'tvMiniSeries', 'tvMovie', 'tvSpecial', 'short', 'video']);
+        const mapped = list
+          .filter((d) => typeof d?.id === 'string' && d.id.startsWith('tt') && d?.l && (!d.qid || validQids.has(d.qid)))
+          .map((d, idx) => {
+            const isSeries = d.qid === 'tvSeries' || d.qid === 'tvMiniSeries';
+            const rawImg = d?.i?.imageUrl ? String(d.i.imageUrl).replace(/_V1_\./i, '_V1_SX420.') : '';
+            return {
+              id: d.id,
+              imdb_id: d.id,
+              name: String(d.l),
+              type: isSeries ? 'series' : 'movie',
+              releaseInfo: d.y ? String(d.y) : undefined,
+              poster: rawImg || undefined,
+              cast: d.s ? String(d.s).split(',').map((s) => s.trim()).filter(Boolean) : undefined,
+              _qid: d.qid || '',
+              _imdbRank: idx,
+            };
+          })
+          .sort((a, b) => {
+            const sa = scoreCatalogHit(a, a._imdbRank) + (a.id === clean ? 2000 : 0);
+            const sb = scoreCatalogHit(b, b._imdbRank) + (b.id === clean ? 2000 : 0);
+            return sb - sa;
+          })
+          .slice(0, 18);
+
+        if (mapped.length > 0) {
+          emitSection({
+            source: 'Best Exact Matches · IMDb',
+            priority: 9500,
+            fastBadge: targetYear ? `🎯 ${targetYear} Match` : '🎯 Best Match',
+            kind: 'imdb',
+            items: mapped,
+          });
+        }
+      })
+      .catch(() => {}),
+  );
+
+  // Tier 0 Ultra-Fast Catalogs (~100-250ms, directly stream-capable via all Nuvio + SkyStream repos!)
+  tasks.push(
+    undiciFetch(`https://v3-cinemeta.strem.io/catalog/movie/top/search=${encodeURIComponent(titleQuery)}.json`, {
+      dispatcher: probePool,
+      signal: AbortSignal.timeout(3500),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (j?.metas?.length) {
+          const withPoster = j.metas.filter((m) => Boolean(m.poster));
+          const pool = withPoster.length >= 4 ? withPoster : j.metas;
+          const ranked = [...pool]
+            .map((m, idx) => ({ m, sc: scoreCatalogHit(m, idx) }))
+            .sort((a, b) => b.sc - a.sc)
+            .slice(0, 18)
+            .map((x) => x.m);
+          emitSection({
+            source: 'Movies Catalog · Direct Play',
+            priority: 8800,
+            fastBadge: '⚡ Instant',
+            kind: 'cinemeta',
+            metaType: 'movie',
+            items: ranked,
+          });
+        }
+      })
+      .catch(() => {}),
+
+    undiciFetch(`https://v3-cinemeta.strem.io/catalog/series/top/search=${encodeURIComponent(titleQuery)}.json`, {
+      dispatcher: probePool,
+      signal: AbortSignal.timeout(3500),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (j?.metas?.length) {
+          const withPoster = j.metas.filter((m) => Boolean(m.poster));
+          const pool = withPoster.length >= 4 ? withPoster : j.metas;
+          const ranked = [...pool]
+            .map((m, idx) => ({ m, sc: scoreCatalogHit(m, idx) }))
+            .sort((a, b) => b.sc - a.sc)
+            .slice(0, 18)
+            .map((x) => x.m);
+          emitSection({
+            source: 'Series Catalog · Direct Play',
+            priority: 8600,
+            fastBadge: '⚡ Instant',
+            kind: 'cinemeta',
+            metaType: 'series',
+            items: ranked,
+          });
+        }
+      })
+      .catch(() => {}),
+
+    // AniList fast GraphQL Anime search
+    undiciFetch('https://graphql.anilist.co', {
+      dispatcher: probePool,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query: `query ($search: String) {
+          Page(page: 1, perPage: 16) {
+            media(search: $search, type: ANIME, sort: POPULARITY_DESC) {
+              id title { romaji english native } coverImage { large extraLarge } bannerImage
+              description averageScore seasonYear status genres duration
+            }
+          }
+        }`,
+        variables: { search: titleQuery },
+      }),
+      signal: AbortSignal.timeout(3500),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        const list = j?.data?.Page?.media;
+        if (list?.length) {
+          emitSection({
+            source: 'Anime · AniList',
+            priority: 8200,
+            fastBadge: '⚡ Fast',
+            kind: 'anilist',
+            items: list,
+          });
+        }
+      })
+      .catch(() => {}),
+  );
+
+  // Top SkyStream Extensions ordered by Historical Play Speed (Priority Queue Top 14!)
+  const skySearchList = (state.extensions || [])
+    .filter((e) => e.enabled !== false && isAllowedExtension(e) && !isCoolingDown(`sky:${e.packageName}`))
+    .map((e) => {
+      const idx = PRIORITY_SKY_PACKAGES.indexOf(e.packageName);
+      return {
+        ext: e,
+        score: getProviderPriorityScore(`sky:${e.packageName}`, idx === -1 ? 999 : idx),
+      };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 14);
+
+  for (const { ext, score } of skySearchList) {
+    tasks.push(
+      (async () => {
+        const t0 = Date.now();
+        try {
+          const res = await invokeSkyPlugin(ext, 'search', [titleQuery], null, {
+            timeoutMs: 4200,
+            preferences: state.pluginPreferences?.[ext.packageName] || {},
+          });
+          const ms = Date.now() - t0;
+          const relevant = Array.isArray(res)
+            ? res.filter((it) => {
+                const t = normText(it?.title || it?.name || '');
+                return queryTokens.length === 0 || queryTokens.some((tok) => t.includes(tok));
+              })
+            : [];
+          if (relevant.length > 0) {
+            void recordProviderStat(`sky:${ext.packageName}`, { ok: true, latencyMs: ms, streamCount: relevant.length });
+            emitSection({
+              source: ext.name,
+              priority: score + Math.max(0, 400 - Math.round(ms / 10)),
+              fastBadge: ms < 900 ? `⚡ ${ms}ms` : `${(ms / 1000).toFixed(1)}s`,
+              kind: 'extension',
+              packageName: ext.packageName,
+              items: relevant.slice(0, 18),
+            });
+          } else {
+            void recordProviderStat(`sky:${ext.packageName}`, { ok: true, latencyMs: ms, streamCount: 0 });
+          }
+        } catch {
+          void recordProviderStat(`sky:${ext.packageName}`, { ok: false, latencyMs: Date.now() - t0 });
+        }
+      })(),
+    );
+  }
+
+  await Promise.allSettled(tasks);
+  if (sections.length > 0) {
+    searchResultCache.set(clean.toLowerCase(), sections);
+  }
+  onEvent({ type: 'done', sections });
+  return sections;
+}
+
+export async function warmOnBoot() {
+  await new Promise((r) => setTimeout(r, 1500));
+  try {
+    await ensureStatsLoaded();
+    const res = await undiciFetch('https://v3-cinemeta.strem.io/catalog/movie/top.json', {
+      dispatcher: probePool,
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) return;
+    const data = await res.json();
+    const topItem = data?.metas?.[0];
+    if (topItem?.name) {
+      await runFastStreamsEngine({
+        title: topItem.name,
+        imdbId: topItem.imdb_id || topItem.id,
+        tmdbId: topItem.moviedb_id ? String(topItem.moviedb_id) : undefined,
+        type: 'movie',
+      }).catch(() => {});
+    }
+  } catch {
+    // Non-fatal boot warmup
+  }
+}

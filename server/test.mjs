@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import JSZip from 'jszip';
+import { loadState, PREINSTALLED_ADDONS } from './storage.mjs';
+import { invokeSkyPlugin, resolveRepoUrl } from './skyJsEngine.mjs';
+import { isAllowedPublicUrl, resolveMagicStreamUrl, srtToVtt, getInlineM3u8 } from './proxy.mjs';
+import { ensureMediaIds, rankStreamsList, detectStreamLanguages } from './godSpeedEngine.mjs';
+import { findFfmpegBins, inspectMediaStream } from './vlcEngine.mjs';
+import { handlePosterProxy } from './posterProxy.mjs';
+
+async function run() {
+  const state = await loadState();
+  assert.ok(state.addons.length >= PREINSTALLED_ADDONS.length - 5, 'Pre-installed addons missing');
+  assert.ok(state.addons.some((a) => a.id === 'com.linvo.cinemeta'), 'Cinemeta built-in addon missing');
+  assert.ok(state.addons.some((a) => a.id === 'org.stremio.opensubtitlesv3'), 'OpenSubtitles v3 addon missing');
+  assert.ok(!state.addons.some((a) => a.id === 'org.radios' || a.id === 'nl.leander.motorsport-hub'), 'Non-movie/TV addon still present');
+  assert.ok(state.extensions.some((e) => e.packageName === 'dev.cinehole.showcase'), 'Showcase plugin missing');
+  assert.ok(state.extensions.some((e) => e.packageName === 'dev.cinehole.archive'), 'Archive plugin missing');
+  assert.ok(!state.extensions.some((e) => e.packageName === 'dev.cinehole.nasa'), 'NASA plugin should be removed');
+  assert.ok(state.extensions.length >= 65, 'All SkyStream extensions should be pre-installed');
+  assert.ok(state.nuvioRepos.length >= 18 && state.nuvioPlugins.length >= 400, 'Expanded Nuvio repos & scrapers should be pre-installed');
+
+  const demo = state.extensions.find((e) => e.packageName === 'dev.cinehole.showcase');
+
+  const home = await invokeSkyPlugin(demo, 'getHome');
+  assert.ok(home && Array.isArray(home.Trending) && home.Trending.length > 0, 'getHome should return Trending items');
+
+  const searchRes = await invokeSkyPlugin(demo, 'search', ['Sintel']);
+  assert.ok(Array.isArray(searchRes) && searchRes.some((i) => i.title === 'Sintel'), 'search should find Sintel');
+
+  const detail = await invokeSkyPlugin(demo, 'load', ['cinehole://showcase/open-cinema-series']);
+  assert.ok(detail && Array.isArray(detail.episodes) && detail.episodes.length === 3, 'load should return 3 episodes');
+
+  const streams = await invokeSkyPlugin(demo, 'loadStreams', ['cinehole://showcase/sintel']);
+  assert.ok(Array.isArray(streams) && streams.length === 2, 'loadStreams should return 2 streams for sintel');
+  assert.ok(streams[0].url.startsWith('/api/proxy?url='), 'THEO HLS stream should be wrapped via /api/proxy');
+
+  // Verify God-Speed ranking & ID resolution
+  const ranked = rankStreamsList([
+    { url: '/a', source: 'Slow', quality: '1080p', verified: true, latencyMs: 2400 },
+    { url: '/b', source: 'Fast', quality: '1080p', verified: true, latencyMs: 120 },
+  ]);
+  assert.equal(ranked[0].source, 'Fast', 'rankStreamsList should rank low-latency verified stream first');
+  const ids = await ensureMediaIds({ imdbId: 'tt1375666', title: 'Inception', type: 'movie' });
+  assert.equal(ids.tmdbId, '27205', 'ensureMediaIds should resolve TMDB ID without API key');
+
+  // Verify JSZip can build & parse .sky plugin archives cleanly
+  const zip = new JSZip();
+  zip.file('plugin.json', JSON.stringify({ packageName: 'test.zip.plugin', name: 'TestZip', version: 1 }));
+  zip.file('plugin.js', 'globalThis.getHome = async (cb) => cb({ success: true, data: {} });');
+  const buf = await zip.generateAsync({ type: 'nodebuffer' });
+  const loadedZip = await JSZip.loadAsync(buf);
+  assert.ok(loadedZip.file('plugin.json') && loadedZip.file('plugin.js'), '.sky zip structure check failed');
+
+  // Verify shortcode 'universe' resolves MegaRepo + nested repos + plugins
+  const uni = await resolveRepoUrl('universe');
+  assert.ok(uni.repos.length >= 1 && uni.plugins.length >= 1, 'universe shortcode should resolve repos & plugins');
+
+  assert.equal(isAllowedPublicUrl('https://example.com/a.m3u8'), true);
+  assert.equal(isAllowedPublicUrl('http://127.0.0.1:8080/a'), false);
+  assert.equal(isAllowedPublicUrl('http://192.168.1.1/a'), false);
+  assert.equal(isAllowedPublicUrl('file:///etc/passwd'), false);
+
+  const vtt = srtToVtt('1\r\n00:00:01,500 --> 00:00:04,000\r\nHello CineHole\r\n');
+  assert.ok(vtt.startsWith('WEBVTT') && vtt.includes('00:00:01.500 --> 00:00:04.000'), 'SRT->VTT conversion failed');
+
+  const m3u8Url = resolveMagicStreamUrl(`magic_m3u8:${Buffer.from('#EXTM3U\n').toString('base64')}`);
+  assert.ok(m3u8Url.startsWith('/api/inline-m3u8/'));
+  assert.equal(getInlineM3u8(m3u8Url.split('/').pop()), '#EXTM3U\n');
+
+  const proxyUrl = resolveMagicStreamUrl(
+    `MAGIC_PROXY_v1${Buffer.from('https://cdn.example.com/v.m3u8').toString('base64')}`,
+    { Referer: 'https://example.com' },
+  );
+  assert.ok(proxyUrl.startsWith('/api/proxy?url=https%3A%2F%2Fcdn.example.com%2Fv.m3u8&h='));
+
+  // Verify VLC Engine (ffmpeg + ffprobe binaries & SSRF rejection)
+  const bins = await findFfmpegBins();
+  assert.ok(bins.ffmpeg && bins.ffprobe, 'ffmpeg & ffprobe binaries should be detected');
+  await assert.rejects(() => inspectMediaStream('http://127.0.0.1:9999/test.mkv'), /Disallowed stream URL/);
+
+  // Verify local WebAssembly binary (cinehole_core.wasm) compiles & validates cleanly
+  const wasmBytes = await fs.readFile('./public/wasm/cinehole_core.wasm');
+  assert.ok(WebAssembly.validate(wasmBytes), 'cinehole_core.wasm must pass WebAssembly.validate');
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  assert.equal(typeof instance.exports.fuzzyScore, 'function', 'fuzzyScore export missing in WASM');
+  assert.equal(typeof instance.exports.scanTsPackets, 'function', 'scanTsPackets export missing in WASM');
+
+  // Verify Dual-Audio & Multi-Language Stream Detection
+  const dualLang = detectStreamLanguages({
+    source: 'HDHub4u · Dual Audio [Hindi + English] 1080p',
+    quality: '1080p',
+    rawUrl: 'https://cdn.example.com/movie-hin-eng.mkv',
+  });
+  assert.equal(dualLang.isDualAudio, true, 'Should detect Dual Audio');
+  assert.ok(dualLang.languages.includes('Hindi') && dualLang.languages.includes('English'), 'Should extract Hindi & English');
+
+  // Verify Poster Proxy SSRF block + SVG fallback status 200 (zero 404 console spam)
+  let ssrfCode = 0;
+  await handlePosterProxy(
+    { query: { url: 'http://127.0.0.1:9999/secret.png' } },
+    { status: (c) => { ssrfCode = c; return { json: () => {} }; }, setHeader: () => {}, send: () => {} },
+  );
+  assert.equal(ssrfCode, 400, 'Poster proxy must block private IP SSRF');
+
+  let svgType = '';
+  let svgBody = '';
+  await handlePosterProxy(
+    { query: { url: '', title: 'Inception', year: '2010' } },
+    {
+      status: () => ({ json: () => {} }),
+      setHeader: (k, v) => { if (k.toLowerCase() === 'content-type') svgType = v; },
+      send: (b) => { svgBody = String(b); },
+    },
+  );
+  assert.ok(svgType.includes('image/svg+xml') && svgBody.includes('Inception'), 'Poster proxy should return SVG fallback card');
+
+  console.log(
+    `All CineHole God-Speed + VLC + WASM tests passed! (ext: ${state.extensions.length}, nuvio: ${state.nuvioPlugins.length} across ${state.nuvioRepos.length} repos, addons: ${state.addons.length})`,
+  );
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
