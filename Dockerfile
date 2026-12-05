@@ -16,7 +16,10 @@ COPY . .
 RUN npm run build
 
 # Pre-bake all 71 SkyStream + 454 Nuvio + 50 Stremio libraries into image for <1s cold starts
-RUN mkdir -p /app/data && node server/bootstrap.mjs || true
+# Ensure /app/data is writable for non-root cloud containers (e.g. Hugging Face uid 1000)
+RUN mkdir -p /app/data/vlc-cache \
+  && (node server/bootstrap.mjs || true) \
+  && chmod -R 777 /app/data
 
 ENV NODE_ENV=production
 # HF Spaces expects 7860 by default; Render/Koyeb/Railway inject PORT automatically

@@ -1,3 +1,12 @@
+---
+title: CineHole
+emoji: 🎬
+colorFrom: purple
+colorTo: indigo
+sdk: docker
+app_port: 7860
+---
+
 # CineHole
 
 Full-stack web media streaming client & extension engine with pre-loaded SkyStream, Nuvio, and Stremio libraries, a local WebAssembly search/packet worker, God-Speed mirror racing, accurate IMDb + year search, Dual-Audio/multi-language switching, and a VLC-grade HTTP range cache + FFmpeg live remux engine.
