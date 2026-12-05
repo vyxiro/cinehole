@@ -1,12 +1,3 @@
----
-title: CineHole
-emoji: 🎬
-colorFrom: purple
-colorTo: indigo
-sdk: docker
-app_port: 7860
----
-
 # CineHole
 
 Full-stack web media streaming client & extension engine with pre-loaded SkyStream, Nuvio, and Stremio libraries, a local WebAssembly search/packet worker, God-Speed mirror racing, accurate IMDb + year search, Dual-Audio/multi-language switching, and a VLC-grade HTTP range cache + FFmpeg live remux engine.
@@ -24,14 +15,15 @@ Open `http://localhost:4747` (`npm run dev` runs Vite HMR on `:5173` alongside t
 
 ## Best Free Cloud Hosting Options
 
-Because CineHole uses a stateful Node.js 22 backend, HLS/range streaming proxy, SSE live search/stream racing, and `ffmpeg` / `ffprobe` for VLC Live Remux, **container-based hosts** work far better than static or serverless hosts (like Vercel/Netlify).
+Because CineHole uses a stateful Node.js 22 backend, HLS/range streaming proxy, SSE live search/stream racing, and `ffmpeg` / `ffprobe` for VLC Live Remux, use a **Docker container host**:
 
-| Platform | Free Specs | Best For | Cold Start / Sleep |
+| Platform | Free Specs | Credit Card? | Notes |
 | --- | --- | --- | --- |
-| **Hugging Face Spaces (Docker)** | **16 GB RAM, 2 vCPU** | Best overall performance & zero OOM risk | Sleeps after 48h inactivity |
-| **Koyeb (Free Web Service)** | 512 MB RAM, Docker | Direct GitHub auto-deploy (no card needed) | Scales to zero when idle |
-| **Render (Free Web Service)** | 512 MB RAM, Docker (`render.yaml`) | One-click GitHub Blueprint deploy | Sleeps after 15m idle (~30–50s wake) |
-| **Oracle Cloud Always Free** | Up to **24 GB RAM / 4 ARM vCPU** | 24/7 always-on server (requires card verification) | Never sleeps |
+| **Render (Free Web Service)** | 512 MB RAM, Docker (`render.yaml`) | **No card needed** | Auto-deploys from GitHub with `ffmpeg`; sleeps after 15m idle |
+| **Koyeb (Free Web Service)** | 512 MB RAM, Docker | Card required (hold check) | Scales to zero after 1h idle |
+| **Oracle Cloud Always Free** | Up to **24 GB RAM / 4 ARM vCPU** | Card verification required | 24/7 always-on VM, never sleeps |
+
+*(Note: Hugging Face Spaces Docker SDK & Cloudflare/Vercel serverless functions do not fit for free Docker + long-lived FFmpeg streaming.)*
 
 ### Deploy via Docker (Any Host)
 
