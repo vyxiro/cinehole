@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { DATA_DIR, isAllowedAddon, isAllowedExtension, isAllowedNuvioScraper, loadState } from './storage.mjs';
@@ -15,9 +16,10 @@ import {
 const STATS_FILE = path.join(DATA_DIR, 'provider-stats.json');
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const LOW_MEM_MODE = Boolean(process.env.RENDER || process.env.LOW_MEM === '1' || os.totalmem() < 1536 * 1024 * 1024);
 
 const probePool = new Agent({
-  connections: 48,
+  connections: LOW_MEM_MODE ? 16 : 48,
   pipelining: 1,
   keepAliveTimeout: 30_000,
   connect: { timeout: 3500 },
@@ -630,6 +632,8 @@ function buildStreamCacheKey({ tmdbId, imdbId, title, type, season, episode }) {
   return `streams:${type}:${imdbId || tmdbId || title}:${season || 0}:${episode || 0}`;
 }
 
+const activeStreamRaces = new Map();
+
 export async function runFastStreamsEngine(params, onEvent = () => {}, signal = null) {
   await ensureStatsLoaded();
   const state = await loadState();
@@ -649,6 +653,35 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
   }
 
   onEvent({ type: 'meta', media: enriched });
+
+  // Coalesce concurrent requests/prewarms for the exact same title into ONE race!
+  const existingRace = activeStreamRaces.get(cacheKey);
+  if (existingRace) {
+    existingRace.listeners.add(onEvent);
+    if (existingRace.latest.length > 0) {
+      onEvent({ type: 'streams', streams: existingRace.latest });
+    }
+    const doneRes = await existingRace.promise;
+    existingRace.listeners.delete(onEvent);
+    return doneRes;
+  }
+
+  const raceEntry = {
+    listeners: new Set([onEvent]),
+    latest: [],
+    promise: null,
+  };
+  const broadcast = (ev) => {
+    for (const fn of raceEntry.listeners) {
+      try {
+        fn(ev);
+      } catch {
+        // ignore listener errors
+      }
+    }
+  };
+
+  raceEntry.promise = (async () => {
 
   // Gather ALL enabled Movie/TV/Anime providers sorted by God-Speed score
   const tasks = [];
@@ -739,16 +772,16 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
   // Sort ALL tasks strictly by God-Speed Priority descending!
   tasks.sort((a, b) => b.priority - a.priority);
 
-  // Execute Wave 1 (top 18 fastest working tasks with strict 5.2s hard cap) then Wave 2 if needed
-  const wave1 = tasks.slice(0, 18);
-  const wave2 = tasks.slice(18, 34);
+  // Execute Wave 1 then Wave 2 if needed — concurrency-bounded so 512MB cloud containers stay well below OOM!
+  const wave1 = tasks.slice(0, LOW_MEM_MODE ? 10 : 18);
+  const wave2 = tasks.slice(LOW_MEM_MODE ? 10 : 18, LOW_MEM_MODE ? 18 : 34);
 
   const seenUrls = new Set();
   let accumulated = [];
   let prewarmedTopUrl = '';
 
   const processBatch = async (rawList) => {
-    if (!rawList || rawList.length === 0 || signal?.aborted) return;
+    if (!rawList || rawList.length === 0) return;
     const unique = [];
     for (const s of rawList) {
       const k = s.rawUrl || s.url;
@@ -758,8 +791,8 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
     }
     if (unique.length === 0) return;
 
-    const probed = await probeStreamsBatch(unique.slice(0, 8), 8);
-    if (probed.length === 0 || signal?.aborted) return;
+    const probed = await probeStreamsBatch(unique.slice(0, LOW_MEM_MODE ? 5 : 8), LOW_MEM_MODE ? 4 : 8);
+    if (probed.length === 0) return;
 
     const fastest = probed[0];
     if (fastest?.providerKey) {
@@ -772,6 +805,7 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
     }
 
     accumulated = rankStreamsList([...accumulated, ...probed]);
+    raceEntry.latest = accumulated;
 
     // Immediately pre-warm top verified fast stream into RAM so Play starts with 0 buffering!
     if (accumulated[0] && accumulated[0].url !== prewarmedTopUrl) {
@@ -779,37 +813,49 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
       void prewarmStreamUrl(accumulated[0].url, accumulated[0].headers);
     }
 
-    onEvent({ type: 'streams', streams: accumulated });
+    broadcast({ type: 'streams', streams: accumulated });
   };
 
-  const runBounded = (list, capMs) =>
-    Promise.race([
-      Promise.allSettled(
-        list.map(async (t) => {
-          if (signal?.aborted) return;
-          const raw = await Promise.race([
-            t.run(),
-            new Promise((r) => setTimeout(() => r([]), capMs - 300)),
-          ]);
-          await processBatch(raw);
-        }),
-      ),
-      new Promise((r) => setTimeout(r, capMs)),
-    ]);
+  const runBounded = (list, capMs) => {
+    const deadline = Date.now() + capMs;
+    const workerCount = Math.min(LOW_MEM_MODE ? 3 : 8, list.length);
+    let idx = 0;
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (idx < list.length && Date.now() < deadline) {
+        const t = list[idx++];
+        const rem = Math.max(400, deadline - Date.now());
+        const raw = await Promise.race([
+          t.run().catch(() => []),
+          new Promise((r) => setTimeout(() => r([]), rem)),
+        ]);
+        await processBatch(raw);
+      }
+    });
+    return Promise.race([Promise.allSettled(workers), new Promise((r) => setTimeout(r, capMs))]);
+  };
 
-  // Launch Wave 1 concurrently
-  await runBounded(wave1, 5200);
+  // Launch Wave 1 cleanly
+  await runBounded(wave1, LOW_MEM_MODE ? 4800 : 5200);
 
   // Only run Wave 2 if Wave 1 didn't hit at least 5 verified fast mirrors!
-  if (accumulated.length < 5 && wave2.length > 0 && !signal?.aborted) {
-    await runBounded(wave2, 4200);
+  if (accumulated.length < 5 && wave2.length > 0) {
+    await runBounded(wave2, LOW_MEM_MODE ? 3600 : 4200);
   }
 
   if (accumulated.length > 0) {
     streamResultCache.set(cacheKey, accumulated);
   }
-  onEvent({ type: 'done', total: accumulated.length });
+  broadcast({ type: 'done', total: accumulated.length });
   return { media: enriched, streams: accumulated };
+  })();
+
+  activeStreamRaces.set(cacheKey, raceEntry);
+  try {
+    return await raceEntry.promise;
+  } finally {
+    activeStreamRaces.delete(cacheKey);
+    raceEntry.listeners.clear();
+  }
 }
 
 export async function runFastSearchEngine(query, onEvent = () => {}, signal = null) {
@@ -1066,6 +1112,11 @@ export async function runFastSearchEngine(query, onEvent = () => {}, signal = nu
 }
 
 export async function warmOnBoot() {
+  if (LOW_MEM_MODE) {
+    // Keep 512MB cloud container boot memory near idle until first user navigation
+    await ensureStatsLoaded().catch(() => {});
+    return;
+  }
   await new Promise((r) => setTimeout(r, 1500));
   try {
     await ensureStatsLoaded();

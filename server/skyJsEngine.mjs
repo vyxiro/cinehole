@@ -18,11 +18,20 @@ const skyHttpPool = new Agent({
 });
 
 const skyCodeCache = new Map();
+const MAX_SKY_CODE_CACHE = 18;
 
 async function getSkyCode(packageName) {
   let code = skyCodeCache.get(packageName);
-  if (typeof code === 'string') return code;
+  if (typeof code === 'string') {
+    skyCodeCache.delete(packageName);
+    skyCodeCache.set(packageName, code);
+    return code;
+  }
   code = await readPluginScript(packageName);
+  if (skyCodeCache.size >= MAX_SKY_CODE_CACHE) {
+    const oldest = skyCodeCache.keys().next().value;
+    if (oldest !== undefined) skyCodeCache.delete(oldest);
+  }
   skyCodeCache.set(packageName, code);
   return code;
 }

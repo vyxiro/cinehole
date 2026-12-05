@@ -1,11 +1,13 @@
 import net from 'node:net';
+import os from 'node:os';
 import { Agent, fetch as undiciFetch } from 'undici';
 
 const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const LOW_MEM = Boolean(process.env.RENDER || process.env.LOW_MEM === '1' || os.totalmem() < 1536 * 1024 * 1024);
 
 export const proxyHttpAgent = new Agent({
-  connections: 64,
+  connections: LOW_MEM ? 24 : 64,
   pipelining: 1,
   keepAliveTimeout: 30_000,
   keepAliveMaxTimeout: 60_000,
@@ -16,7 +18,7 @@ const inlinePlaylists = new Map();
 const MAX_PLAYLISTS = 60;
 
 // Bounded LRU RAM cache for Zero-Buffer HLS playlists, segments & MP4 head chunks
-const MAX_RAM_CACHE_BYTES = 80 * 1024 * 1024;
+const MAX_RAM_CACHE_BYTES = (LOW_MEM ? 20 : 80) * 1024 * 1024;
 const CACHE_TTL_MS = 120_000;
 const ramCache = new Map(); // cacheKey -> { buf: Buffer, contentType, status, contentRange, acceptRanges, createdAt }
 let ramCacheBytes = 0;

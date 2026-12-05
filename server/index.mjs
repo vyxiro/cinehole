@@ -1,5 +1,12 @@
 import express from 'express';
 import cors from 'cors';
+
+process.on('uncaughtException', (err) => {
+  console.error('[CineHole] Uncaught exception kept alive:', err?.message || err);
+});
+process.on('unhandledRejection', (err) => {
+  console.error('[CineHole] Unhandled rejection kept alive:', err?.message || err);
+});
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -597,7 +604,11 @@ app.post('/api/extensions/run', async (req, res) => {
     if (fn === 'getHome' && data) setCached(cacheKey, data, 5 * 60 * 1000);
     res.json({ ok: true, data });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (req.body?.fn === 'getHome') {
+      res.json({ ok: false, data: null, error: err.message });
+    } else {
+      res.status(500).json({ error: err.message });
+    }
   }
 });
 

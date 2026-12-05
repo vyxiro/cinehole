@@ -22,6 +22,7 @@ RUN mkdir -p /app/data/vlc-cache \
   && chmod -R 777 /app/data
 
 ENV NODE_ENV=production
+ENV NODE_OPTIONS="--max-old-space-size=300"
 # HF Spaces expects 7860 by default; Render/Koyeb/Railway inject PORT automatically
 ENV PORT=7860
 

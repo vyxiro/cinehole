@@ -1,14 +1,17 @@
+import os from 'node:os';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { isAllowedPublicUrl } from './proxy.mjs';
 
+const LOW_MEM = Boolean(process.env.RENDER || process.env.LOW_MEM === '1' || os.totalmem() < 1536 * 1024 * 1024);
+
 const posterPool = new Agent({
-  connections: 32,
+  connections: LOW_MEM ? 16 : 32,
   keepAliveTimeout: 20_000,
   connect: { timeout: 3500 },
 });
 
 const posterCache = new Map();
-const MAX_POSTER_CACHE = 600;
+const MAX_POSTER_CACHE = LOW_MEM ? 120 : 600;
 const POSTER_TTL_MS = 12 * 3600 * 1000;
 
 function escapeXml(str) {

@@ -29,6 +29,7 @@ export const httpPool = new Agent({
 });
 
 const nuvioCodeCache = new Map();
+const MAX_NUVIO_CODE_CACHE = 24;
 const cinemetaHintCache = new Map();
 
 export function invalidateNuvioCodeCache(scraperId) {
@@ -38,8 +39,16 @@ export function invalidateNuvioCodeCache(scraperId) {
 
 async function getNuvioCode(scraperId) {
   let code = nuvioCodeCache.get(scraperId);
-  if (typeof code === 'string') return code;
+  if (typeof code === 'string') {
+    nuvioCodeCache.delete(scraperId);
+    nuvioCodeCache.set(scraperId, code);
+    return code;
+  }
   code = await readNuvioScript(scraperId);
+  if (nuvioCodeCache.size >= MAX_NUVIO_CODE_CACHE) {
+    const oldest = nuvioCodeCache.keys().next().value;
+    if (oldest !== undefined) nuvioCodeCache.delete(oldest);
+  }
   nuvioCodeCache.set(scraperId, code);
   return code;
 }
