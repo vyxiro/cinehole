@@ -171,6 +171,7 @@ export function PlayerPage() {
   const [isLocked, setIsLocked] = useState(false);
   const [unlockHint, setUnlockHint] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPiP, setIsPiP] = useState(false);
   const [speed, setSpeed] = useState(state?.settings.defaultPlaybackSpeed || 1);
   const unlockTimerRef = useRef<number | null>(null);
 
@@ -872,6 +873,8 @@ export function PlayerPage() {
         applyVolumeGain(volumeGain - 0.1);
       } else if (e.key.toLowerCase() === 'f') {
         void toggleFullscreen();
+      } else if (e.key.toLowerCase() === 'p') {
+        void togglePiP();
       } else if (e.key.toLowerCase() === 'm') {
         v.muted = !v.muted;
         setMuted(v.muted);
@@ -945,14 +948,58 @@ export function PlayerPage() {
     }
   };
 
-  const togglePiP = async () => {
+  // Sync Picture-in-Picture state with browser PiP window
+  useEffect(() => {
     const v = videoRef.current;
-    if (!v || !document.pictureInPictureEnabled) return;
+    if (!v) return;
+    const onEnter = () => setIsPiP(true);
+    const onLeave = () => setIsPiP(false);
+    v.addEventListener('enterpictureinpicture', onEnter);
+    v.addEventListener('leavepictureinpicture', onLeave);
+    return () => {
+      v.removeEventListener('enterpictureinpicture', onEnter);
+      v.removeEventListener('leavepictureinpicture', onLeave);
+    };
+  }, [activeStream?.url]);
+
+  const togglePiP = async () => {
+    const v = videoRef.current as
+      | (HTMLVideoElement & {
+          webkitSupportsPresentationMode?: (mode: string) => boolean;
+          webkitPresentationMode?: string;
+          webkitSetPresentationMode?: (mode: string) => void;
+        })
+      | null;
+    if (!v) return;
     try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else await v.requestPictureInPicture();
+      // Standard Picture-in-Picture API (Chrome, Edge, Android Chrome, Desktop)
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+        setIsPiP(false);
+        showOsd('Exited Picture-in-Picture');
+        return;
+      }
+      if (document.pictureInPictureEnabled && typeof v.requestPictureInPicture === 'function') {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen().catch(() => {});
+        }
+        await v.requestPictureInPicture();
+        setIsPiP(true);
+        showOsd('Picture-in-Picture On');
+        return;
+      }
+      // iOS Safari WebKit PiP fallback
+      if (v.webkitSupportsPresentationMode?.('picture-in-picture') && v.webkitSetPresentationMode) {
+        const nextMode = v.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
+        v.webkitSetPresentationMode(nextMode);
+        const active = nextMode === 'picture-in-picture';
+        setIsPiP(active);
+        showOsd(active ? 'Picture-in-Picture On' : 'Exited Picture-in-Picture');
+        return;
+      }
+      showOsd('Picture-in-Picture unavailable in this browser');
     } catch {
-      // ignore PiP failure
+      showOsd('Start playback first or allow Picture-in-Picture');
     }
   };
 
@@ -1292,6 +1339,14 @@ export function PlayerPage() {
             >
               <Lock size={14} /> <span className="player-btn-label">Lock</span>
             </button>
+            <button
+              type="button"
+              className={isPiP ? 'pill-btn primary' : 'pill-btn ghost'}
+              title="Picture in Picture (P)"
+              onClick={() => void togglePiP()}
+            >
+              <PictureInPicture2 size={14} /> <span>PiP</span>
+            </button>
             <button type="button" className="pill-btn ghost" onClick={() => setDrawer('audio')} title="Select Audio Language">
               <Languages size={15} />{' '}
               <span>{activeAudioDisplay}</span>
@@ -1447,8 +1502,13 @@ export function PlayerPage() {
               >
                 <Captions size={15} /> <span className="player-btn-label">Subs ({subtitles.length})</span>
               </button>
-              <button type="button" className="icon-circle player-pip-btn" onClick={() => void togglePiP()} title="Picture in Picture">
-                <PictureInPicture2 size={16} />
+              <button
+                type="button"
+                className={`pill-btn ${isPiP ? 'primary' : 'ghost'} player-ctrl-pill`}
+                onClick={() => void togglePiP()}
+                title="Picture in Picture (P)"
+              >
+                <PictureInPicture2 size={15} /> <span>PiP</span>
               </button>
               <button type="button" className="icon-circle" onClick={() => void toggleFullscreen()} title="Fullscreen / Landscape (F)">
                 {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}

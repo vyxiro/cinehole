@@ -1021,8 +1021,7 @@ textarea {
     width: 56px;
     height: 56px;
   }
-  .player-vol-slider-wrap,
-  .player-pip-btn {
+  .player-vol-slider-wrap {
     display: none;
   }
   .player-btn-label {
