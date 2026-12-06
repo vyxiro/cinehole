@@ -226,6 +226,7 @@ function buildUpstreamHeaders(customHeaders = {}, extraRange = null) {
 function rewriteM3u8Content(content, baseUrl, headersParam) {
   const orderedSegs = [];
   const orderedVariants = [];
+  const orderedAudioPlaylists = [];
   let expectVariantNext = false;
 
   const resolveAndWrap = (uri, trackAs = 'seg') => {
@@ -237,6 +238,7 @@ function rewriteM3u8Content(content, baseUrl, headersParam) {
       if (headersParam) params.set('h', headersParam);
       if (trackAs === 'seg') orderedSegs.push(abs);
       else if (trackAs === 'variant') orderedVariants.push(abs);
+      else if (trackAs === 'audio') orderedAudioPlaylists.push(abs);
       return `/api/proxy?${params.toString()}`;
     } catch {
       return uri;
@@ -250,7 +252,8 @@ function rewriteM3u8Content(content, baseUrl, headersParam) {
       if (!trimmed) return line;
       if (trimmed.startsWith('#')) {
         expectVariantNext = trimmed.startsWith('#EXT-X-STREAM-INF');
-        return line.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${resolveAndWrap(uri, 'key')}"`);
+        const isAudioMedia = /^#EXT-X-MEDIA:.*TYPE=AUDIO/i.test(trimmed);
+        return line.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${resolveAndWrap(uri, isAudioMedia ? 'audio' : 'key')}"`);
       }
       const isVariant = expectVariantNext || /\.m3u8(\?|$)/i.test(trimmed);
       expectVariantNext = false;
@@ -269,7 +272,7 @@ function rewriteM3u8Content(content, baseUrl, headersParam) {
     }
   }
 
-  return { rewritten, orderedSegs, orderedVariants };
+  return { rewritten, orderedSegs, orderedVariants, orderedAudioPlaylists };
 }
 
 async function prefetchUrlToRam(absUrl, hParam = '', rangeHeader = null) {
@@ -297,7 +300,7 @@ async function prefetchUrlToRam(absUrl, hParam = '', rangeHeader = null) {
       if (buf.length > 12 * 1024 * 1024) return null;
 
       if (contentType.includes('mpegurl') || /\.m3u8(\?|$)/i.test(res.url || absUrl)) {
-        const { rewritten, orderedSegs, orderedVariants } = rewriteM3u8Content(
+        const { rewritten, orderedSegs, orderedVariants, orderedAudioPlaylists } = rewriteM3u8Content(
           buf.toString('utf8'),
           res.url || absUrl,
           hParam,
@@ -310,13 +313,16 @@ async function prefetchUrlToRam(absUrl, hParam = '', rangeHeader = null) {
           acceptRanges: 'none',
         };
         setRamEntry(key, entry);
-        // Warm first variant or first 2 segments automatically
+        // Warm first video variant & audio track sub-playlists for instant language switching
         if (orderedVariants.length > 0) {
           void prefetchUrlToRam(orderedVariants[0], hParam);
         } else if (orderedSegs.length > 0) {
           for (const seg of orderedSegs.slice(0, 2)) {
             void prefetchUrlToRam(seg, hParam);
           }
+        }
+        for (const audioPl of orderedAudioPlaylists.slice(0, 3)) {
+          void prefetchUrlToRam(audioPl, hParam);
         }
         return entry;
       }
@@ -496,7 +502,7 @@ export async function handleMediaProxy(req, res) {
 
     if (isPlaylist && upstream.ok) {
       const text = await upstream.text();
-      const { rewritten, orderedSegs, orderedVariants } = rewriteM3u8Content(
+      const { rewritten, orderedSegs, orderedVariants, orderedAudioPlaylists } = rewriteM3u8Content(
         text,
         upstream.url || targetUrl,
         hParam,
@@ -515,6 +521,9 @@ export async function handleMediaProxy(req, res) {
         for (const seg of orderedSegs.slice(0, 2)) {
           void prefetchUrlToRam(seg, hParam);
         }
+      }
+      for (const audioPl of orderedAudioPlaylists.slice(0, 3)) {
+        void prefetchUrlToRam(audioPl, hParam);
       }
 
       res.status(200);

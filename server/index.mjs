@@ -194,6 +194,7 @@ app.put('/api/state', async (req, res) => {
           'activeExtensionId',
           'watchHistoryEnabled',
           'preferredSubtitleLang',
+          'preferredAudioLang',
           'subtitleFontSize',
           'subtitleColor',
           'subtitleBgOpacity',

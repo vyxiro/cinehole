@@ -162,6 +162,7 @@ export interface AppSettings {
   openSubtitlesPassword: string;
   subdlApiKey: string;
   preferredSubtitleLang: string;
+  preferredAudioLang?: string;
   activeExtensionId: string;
   subtitleFontSize: number;
   subtitleColor: string;

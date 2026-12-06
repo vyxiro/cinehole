@@ -52,6 +52,73 @@ function buildFfmpegHeadersArg(customHeaders = {}) {
   );
 }
 
+const ISO_LANG_LABELS = {
+  en: 'English',
+  eng: 'English',
+  hi: 'Hindi',
+  hin: 'Hindi',
+  ta: 'Tamil',
+  tam: 'Tamil',
+  te: 'Telugu',
+  tel: 'Telugu',
+  ml: 'Malayalam',
+  mal: 'Malayalam',
+  kn: 'Kannada',
+  kan: 'Kannada',
+  bn: 'Bengali',
+  ben: 'Bengali',
+  mr: 'Marathi',
+  mar: 'Marathi',
+  pa: 'Punjabi',
+  pan: 'Punjabi',
+  pun: 'Punjabi',
+  ja: 'Japanese',
+  jpn: 'Japanese',
+  ko: 'Korean',
+  kor: 'Korean',
+  es: 'Spanish',
+  spa: 'Spanish',
+  esp: 'Spanish',
+  fr: 'French',
+  fre: 'French',
+  fra: 'French',
+  de: 'German',
+  ger: 'German',
+  deu: 'German',
+  it: 'Italian',
+  ita: 'Italian',
+  pt: 'Portuguese',
+  por: 'Portuguese',
+  ru: 'Russian',
+  rus: 'Russian',
+  ar: 'Arabic',
+  ara: 'Arabic',
+  tr: 'Turkish',
+  tur: 'Turkish',
+  id: 'Indonesian',
+  ind: 'Indonesian',
+  zh: 'Chinese',
+  zho: 'Chinese',
+  chi: 'Chinese',
+};
+
+function formatAudioTrackTitle(track, idx) {
+  const rawLang = String(track?.tags?.language || track?.tags?.LANGUAGE || '').trim();
+  const langLower = rawLang.toLowerCase();
+  const langLabel = ISO_LANG_LABELS[langLower] || (rawLang && langLower !== 'und' ? rawLang.toUpperCase() : '');
+  const rawTitle = String(track?.tags?.title || track?.tags?.handler_name || '').trim();
+  const cleanRawTitle = rawTitle && !/^soundhandler$/i.test(rawTitle) ? rawTitle : '';
+  const ch = Number(track?.channels || 0);
+  const chTag = ch >= 6 ? '5.1' : ch === 2 ? 'Stereo' : '';
+  const codec = track?.codec_name ? String(track.codec_name).toUpperCase() : '';
+  const base =
+    cleanRawTitle && langLabel && !cleanRawTitle.toLowerCase().includes(langLabel.toLowerCase())
+      ? `${langLabel} · ${cleanRawTitle}`
+      : cleanRawTitle || langLabel || `Audio Track ${idx + 1}`;
+  const suffix = [codec, chTag].filter(Boolean).join(' · ');
+  return suffix ? `${base} (${suffix})` : base;
+}
+
 export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) {
   const unpacked = unpackProxyTarget(maybeProxiedUrl);
   const absUrl = unpacked.url || maybeProxiedUrl;
@@ -79,17 +146,21 @@ export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) 
     'quiet',
     '-print_format',
     'json',
+    '-analyzeduration',
+    '2500000',
+    '-probesize',
+    '2000000',
     '-show_format',
     '-show_streams',
     '-headers',
     buildFfmpegHeadersArg(hdrs),
     '-rw_timeout',
-    '4000000',
+    '6000000',
     absUrl,
   ];
 
   try {
-    const { stdout } = await execFileAsync(ffprobe, args, { timeout: 5000, maxBuffer: 2 * 1024 * 1024 });
+    const { stdout } = await execFileAsync(ffprobe, args, { timeout: 7000, maxBuffer: 2 * 1024 * 1024 });
     const parsed = JSON.parse(stdout || '{}');
     const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
     const video = streams.find((s) => s.codec_type === 'video');
@@ -116,6 +187,13 @@ export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) 
         fmt.includes('asf') ||
         (fmt.includes('matroska') && (unsupportedAudio || vCodec === 'hevc' || vCodec === 'h265' || audioTracks.length > 1)));
 
+    const formattedTracks = audioTracks.map((a, idx) => ({
+      index: idx,
+      codec: a.codec_name || 'audio',
+      lang: a.tags?.language || a.tags?.LANGUAGE || 'und',
+      title: formatAudioTrackTitle(a, idx),
+    }));
+
     const info = {
       available: true,
       formatName: fmt,
@@ -124,16 +202,13 @@ export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) 
       audioCodec: aCodec || 'unknown',
       width: Number(video?.width || 0),
       height: Number(video?.height || 0),
-      audioTracks: audioTracks.map((a, idx) => ({
-        index: idx,
-        codec: a.codec_name || 'audio',
-        lang: a.tags?.language || 'und',
-        title: a.tags?.title || `Track ${idx + 1}`,
-      })),
+      audioTracks: formattedTracks,
       copyableVideo,
       needsRemux,
     };
-    probeCache.set(absUrl, { at: Date.now(), info });
+    if (formattedTracks.length > 0 || vCodec) {
+      probeCache.set(absUrl, { at: Date.now(), info });
+    }
     return info;
   } catch {
     return {

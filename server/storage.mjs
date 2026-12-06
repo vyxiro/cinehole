@@ -645,6 +645,7 @@ const DEFAULT_STATE = {
     openSubtitlesPassword: '',
     subdlApiKey: '',
     preferredSubtitleLang: 'en',
+    preferredAudioLang: 'Original',
     activeExtensionId: 'dev.cinehole.showcase',
     subtitleFontSize: 20,
     subtitleColor: '#FFFFFF',

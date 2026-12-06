@@ -136,7 +136,7 @@ export function PlayerPage() {
       : savedFallback && !fallbackExpired
         ? savedFallback
         : null;
-  const { state, recordWatchProgress, notify } = useApp();
+  const { state, recordWatchProgress, updateSettings, notify } = useApp();
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -186,7 +186,12 @@ export function PlayerPage() {
   const [activeAudioIndex, setActiveAudioIndex] = useState(0);
   const [hlsAudioTracks, setHlsAudioTracks] = useState<Array<{ index: number; title: string; lang: string }>>([]);
   const [activeHlsAudioIndex, setActiveHlsAudioIndex] = useState(0);
-  const [selectedPreferredLang, setSelectedPreferredLang] = useState<string>(effectiveState?.preferredLanguage || '');
+  const [selectedPreferredLang, setSelectedPreferredLang] = useState<string>(
+    effectiveState?.preferredLanguage ||
+      (state?.settings.preferredAudioLang && state.settings.preferredAudioLang !== 'Original'
+        ? state.settings.preferredAudioLang
+        : ''),
+  );
   const manualAudioOverrideRef = useRef(false);
   const [codecSummary, setCodecSummary] = useState<{ video?: string; audio?: string; res?: string }>({});
   const [showStats, setShowStats] = useState(false);
@@ -445,6 +450,34 @@ export function PlayerPage() {
         video.src = playlistUrl;
         video.onloadedmetadata = () => {
           setBuffering(false);
+          // Support native Safari / iOS audioTracks on HLS master playlists
+          const nativeTracks = (video as unknown as {
+            audioTracks?: ArrayLike<{ enabled: boolean; label?: string; language?: string }>;
+          }).audioTracks;
+          if (nativeTracks && nativeTracks.length > 0) {
+            const list: Array<{ index: number; title: string; lang: string }> = [];
+            let activeIdx = 0;
+            for (let i = 0; i < nativeTracks.length; i++) {
+              const t = nativeTracks[i];
+              if (t.enabled) activeIdx = i;
+              list.push({
+                index: i,
+                title: t.label || t.language || `Audio Track ${i + 1}`,
+                lang: t.language || 'und',
+              });
+            }
+            setHlsAudioTracks(list);
+            if (!manualAudioOverrideRef.current && selectedPreferredLang && list.length > 1) {
+              const match = findMatchingAudioTrack(list, selectedPreferredLang);
+              if (match) {
+                for (let i = 0; i < nativeTracks.length; i++) {
+                  nativeTracks[i].enabled = i === match.index;
+                }
+                activeIdx = match.index;
+              }
+            }
+            setActiveHlsAudioIndex(activeIdx);
+          }
           if (!isRemux && resumeAtSec > 2 && (!video.duration || video.duration > resumeAtSec + 4)) {
             video.currentTime = resumeAtSec;
           }
@@ -480,6 +513,7 @@ export function PlayerPage() {
           const match = findMatchingAudioTrack(list, selectedPreferredLang);
           if (match && hls.audioTrack !== match.index) {
             hls.audioTrack = match.index;
+            hls.startLoad();
             setActiveHlsAudioIndex(match.index);
             return;
           }
@@ -1578,11 +1612,11 @@ export function PlayerPage() {
             )}
 
             {drawer === 'audio' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 {hlsAudioTracks.length > 1 && (
                   <>
                     <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                      Embedded Audio Tracks
+                      Stream Audio Tracks
                     </div>
                     {hlsAudioTracks.map((tr) => (
                       <button
@@ -1591,11 +1625,23 @@ export function PlayerPage() {
                         className={`pill-btn${activeHlsAudioIndex === tr.index ? ' primary' : ''}`}
                         style={{ borderRadius: 12, justifyContent: 'space-between' }}
                         onClick={() => {
+                          manualAudioOverrideRef.current = true;
                           if (hlsRef.current) {
                             hlsRef.current.audioTrack = tr.index;
+                            hlsRef.current.startLoad();
                             setActiveHlsAudioIndex(tr.index);
-                            showOsd(`Audio: ${tr.title}`);
+                          } else if (videoRef.current) {
+                            const nativeTracks = (videoRef.current as unknown as {
+                              audioTracks?: ArrayLike<{ enabled: boolean }>;
+                            }).audioTracks;
+                            if (nativeTracks) {
+                              for (let i = 0; i < nativeTracks.length; i++) {
+                                nativeTracks[i].enabled = i === tr.index;
+                              }
+                            }
+                            setActiveHlsAudioIndex(tr.index);
                           }
+                          showOsd(`Audio: ${tr.title}`);
                           setDrawer('none');
                         }}
                       >
@@ -1609,7 +1655,7 @@ export function PlayerPage() {
                 {audioTracks.length > 1 && (
                   <>
                     <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                      Dual-Audio File Tracks
+                      Embedded Audio Tracks
                     </div>
                     {audioTracks.map((tr) => (
                       <button
@@ -1618,6 +1664,7 @@ export function PlayerPage() {
                         className={`pill-btn${activeAudioIndex === tr.index ? ' primary' : ''}`}
                         style={{ borderRadius: 12, justifyContent: 'space-between' }}
                         onClick={() => {
+                          manualAudioOverrideRef.current = true;
                           setActiveAudioIndex(tr.index);
                           setRemuxTrigger({
                             startSec: Math.floor(currentTime),
@@ -1635,96 +1682,8 @@ export function PlayerPage() {
                   </>
                 )}
 
-                {languageOptions.length > 0 ? (
-                  <>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                      Available Languages (1-Click Switch)
-                    </div>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                      {languageOptions.map(({ lang, bestStream }) => {
-                        const isCur = selectedPreferredLang
-                          ? selectedPreferredLang.toLowerCase() === lang.toLowerCase()
-                          : lang === 'Dual Audio'
-                            ? activeStreamEnriched?.isDualAudio
-                            : activeStreamEnriched?.languages?.includes(lang);
-                        return (
-                          <button
-                            key={`pick_lang_${lang}`}
-                            type="button"
-                            className={`pill-btn${isCur ? ' primary' : ''}`}
-                            style={{ padding: '7px 14px', fontSize: 13 }}
-                            onClick={async () => {
-                              manualAudioOverrideRef.current = true;
-                              setSelectedPreferredLang(lang);
-
-                              const embeddedHls = findMatchingAudioTrack(hlsAudioTracks, lang);
-                              if (embeddedHls && hlsRef.current && hlsAudioTracks.length > 1) {
-                                hlsRef.current.audioTrack = embeddedHls.index;
-                                setActiveHlsAudioIndex(embeddedHls.index);
-                                showOsd(`Audio: ${lang}`);
-                                setDrawer('none');
-                                return;
-                              }
-
-                              const embeddedFile = findMatchingAudioTrack(audioTracks, lang);
-                              if (embeddedFile && audioTracks.length > 1) {
-                                setActiveAudioIndex(embeddedFile.index);
-                                setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
-                                showOsd(`Audio: ${lang}`);
-                                setDrawer('none');
-                                return;
-                              }
-
-                              if (bestStream.url !== activeStream.url) {
-                                manualAudioOverrideRef.current = false;
-                                switchToStream(bestStream, `Language: ${lang}`);
-                                setDrawer('none');
-                                return;
-                              }
-
-                                // If user picked a specific language inside a Dual Audio stream without scanned tracks yet, inspect tracks right away!
-                                if (lang !== 'Dual Audio' && (activeStreamEnriched?.isDualAudio || audioTracks.length === 0)) {
-                                  showOsd(`Checking ${lang} audio track...`);
-                                  try {
-                                    const inspected = await vlcApi.inspect(
-                                      activeStream.rawUrl || activeStream.url,
-                                      activeStream.headers || null,
-                                    );
-                                    const tracks = inspected.audioTracks || [];
-                                    if (tracks.length > 0) setAudioTracks(tracks);
-                                    const matched = findMatchingAudioTrack(tracks, lang);
-                                    if (matched && tracks.length > 1) {
-                                      setActiveAudioIndex(matched.index);
-                                      setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
-                                      showOsd(`Audio: ${lang}`);
-                                      setDrawer('none');
-                                      return;
-                                    }
-                                    if (tracks.length > 1) {
-                                      showOsd('Select audio track below');
-                                      return;
-                                    }
-                                    if (tracks.length === 1) {
-                                      showOsd('Only 1 audio track in this file');
-                                      return;
-                                    }
-                                  } catch {
-                                    // fall through to status OSD
-                                  }
-                                }
-
-                                showOsd(audioTracks.length === 1 ? 'Only 1 audio track available' : `Playing: ${lang}`);
-                                setDrawer('none');
-                              }}
-                          >
-                            {lang}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </>
-                ) : (
-                  <div style={{ fontSize: 13, color: 'var(--text-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px', borderRadius: 12, background: 'var(--bg-elevated)' }}>
+                {hlsAudioTracks.length <= 1 && audioTracks.length <= 1 && (
+                  <div style={{ fontSize: 13, color: 'var(--text-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px', borderRadius: 12, background: 'var(--bg-elevated)', gap: 8 }}>
                     <span>
                       {audioTracks.length === 1 || hlsAudioTracks.length === 1
                         ? 'Single Audio Track Only'
@@ -1740,25 +1699,21 @@ export function PlayerPage() {
                   </div>
                 )}
 
-                {allStreams.some((s) => s.url !== activeStream.url && (s.isDualAudio || (s.languages && s.languages.length > 0))) && (
+                {allStreams.some((s) => s.url !== activeStream.url && s.languages && s.languages.length > 0) && (
                   <>
-                    <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginTop: 4 }}>
-                      All Language Sources
+                    <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginTop: 2 }}>
+                      Alternate Language Servers
                     </div>
-                    <div className="thin-scrollbar" style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 210, overflowY: 'auto' }}>
+                    <div className="thin-scrollbar" style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 190, overflowY: 'auto' }}>
                       {allStreams
-                        .filter((s) => s.isDualAudio || (s.languages && s.languages.length > 0))
-                        .slice(0, 14)
+                        .filter((s) => s.url !== activeStream.url && s.languages && s.languages.length > 0)
+                        .slice(0, 12)
                         .map((s, idx) => (
                           <button
                             key={`lang_mirror_${idx}`}
                             type="button"
                             className="pill-btn"
-                            style={{
-                              borderRadius: 12,
-                              justifyContent: 'space-between',
-                              borderColor: s.url === activeStream.url ? 'var(--primary)' : undefined,
-                            }}
+                            style={{ borderRadius: 12, justifyContent: 'space-between' }}
                             onClick={() => {
                               switchToStream(s, s.languages?.[0] ? `Audio: ${s.languages[0]}` : undefined);
                               setDrawer('none');
@@ -1766,11 +1721,6 @@ export function PlayerPage() {
                           >
                             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.source}</span>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                              {s.isDualAudio && (
-                                <span className="badge" style={{ color: '#fbbf24', borderColor: 'rgba(251,191,36,0.35)' }}>
-                                  Dual
-                                </span>
-                              )}
                               {s.languages?.length ? <span className="badge">{s.languages.join('/')}</span> : null}
                               {s.quality && <span className="badge accent">{s.quality}</span>}
                             </div>
@@ -1780,21 +1730,85 @@ export function PlayerPage() {
                   </>
                 )}
 
-                {hlsAudioTracks.length <= 1 && audioTracks.length <= 1 && (
-                  <div style={{ fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                    {languageOptions.length === 0 && 'No extra dubbed streams found for this link. '}
-                    <button
-                      type="button"
-                      className="pill-btn"
-                      style={{ display: 'inline-flex', padding: '4px 10px', fontSize: 12 }}
-                      onClick={() => {
-                        setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
-                        setDrawer('none');
-                      }}
-                    >
-                      Scan Embedded Audio Tracks
-                    </button>
+                {/* SkyStream-style Default Audio Language Preference */}
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginBottom: 8 }}>
+                    Default Audio Language (Auto-Select)
                   </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {['Original', 'Hindi', 'English', 'Tamil', 'Telugu', 'Malayalam', 'Kannada', 'Japanese', 'Korean', 'Spanish'].map((langOpt) => {
+                      const activePref = (state?.settings.preferredAudioLang || 'Original') === langOpt;
+                      return (
+                        <button
+                          key={`pref_audio_${langOpt}`}
+                          type="button"
+                          className={`pill-btn${activePref ? ' primary' : ''}`}
+                          style={{ padding: '5px 11px', fontSize: 12 }}
+                          onClick={() => {
+                            const nextLang = langOpt === 'Original' ? '' : langOpt;
+                            manualAudioOverrideRef.current = false;
+                            setSelectedPreferredLang(nextLang);
+                            void updateSettings({ preferredAudioLang: langOpt });
+                            // Immediately apply to active video if matching embedded track exists
+                            if (nextLang && hlsAudioTracks.length > 1) {
+                              const match = findMatchingAudioTrack(hlsAudioTracks, nextLang);
+                              if (match && hlsRef.current) {
+                                hlsRef.current.audioTrack = match.index;
+                                hlsRef.current.startLoad();
+                                setActiveHlsAudioIndex(match.index);
+                                showOsd(`Default Audio: ${langOpt}`);
+                                setDrawer('none');
+                                return;
+                              }
+                            }
+                            if (nextLang && audioTracks.length > 1) {
+                              const match = findMatchingAudioTrack(audioTracks, nextLang);
+                              if (match && match.index !== activeAudioIndex) {
+                                setActiveAudioIndex(match.index);
+                                setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
+                                showOsd(`Default Audio: ${langOpt}`);
+                                setDrawer('none');
+                                return;
+                              }
+                            }
+                            showOsd(`Default Audio: ${langOpt}`);
+                          }}
+                        >
+                          {langOpt}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {hlsAudioTracks.length <= 1 && audioTracks.length === 0 && (
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    style={{ alignSelf: 'flex-start', padding: '6px 12px', fontSize: 12 }}
+                    onClick={async () => {
+                      showOsd('Scanning embedded audio tracks...');
+                      try {
+                        const probe = await vlcApi.inspect(
+                          activeStream.rawUrl || activeStream.url,
+                          activeStream.headers || null,
+                        );
+                        const tracks = probe.audioTracks || [];
+                        if (tracks.length > 0) setAudioTracks(tracks);
+                        showOsd(
+                          tracks.length > 1
+                            ? `Found ${tracks.length} audio tracks`
+                            : tracks.length === 1
+                              ? `Only 1 audio track (${tracks[0].title})`
+                              : 'No extra tracks detected in this stream',
+                        );
+                      } catch {
+                        showOsd('Track scan unavailable for this stream');
+                      }
+                    }}
+                  >
+                    Scan Container for Hidden Audio Tracks
+                  </button>
                 )}
               </div>
             )}

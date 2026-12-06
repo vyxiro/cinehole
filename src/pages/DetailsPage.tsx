@@ -375,17 +375,22 @@ export function DetailsPage() {
   const historyEntry = state?.history.find((h) => h.id === item?.id);
 
   const availableLanguages = useMemo(() => {
-    const langs = new Set<string>();
-    let hasDual = false;
+    const langs = new Map<string, Set<string>>();
     for (const s of rankedStreams) {
-      if (s.isDualAudio || (s.languages && s.languages.length >= 2)) hasDual = true;
-      for (const l of s.languages || []) langs.add(l);
+      const urlKey = s.rawUrl || s.url;
+      for (const l of s.languages || []) {
+        if (!langs.has(l)) langs.set(l, new Set());
+        langs.get(l)!.add(urlKey);
+      }
     }
-    const specific = Array.from(langs).sort();
-    // Only show language filter selector when streams genuinely offer 2+ distinct audio languages
-    if (specific.length < 2) return ['all'];
+    const specific = Array.from(langs.keys()).sort();
+    // Only show pre-playback language filter pills if 2+ specific languages map to genuinely distinct stream URLs
+    const allDistinctUrls = new Set<string>();
+    for (const urls of langs.values()) {
+      for (const u of urls) allDistinctUrls.add(u);
+    }
+    if (specific.length < 2 || allDistinctUrls.size < 2) return ['all'];
     const list: string[] = ['all'];
-    if (hasDual) list.push('Dual Audio');
     for (const l of specific) list.push(l);
     return list;
   }, [rankedStreams]);
@@ -465,12 +470,16 @@ export function DetailsPage() {
 
   const launchStream = (stream: StreamSource, allStreams: StreamSource[], ep?: Episode) => {
     setActiveSourcePicker(null);
+    const defaultAudio =
+      state?.settings.preferredAudioLang && state.settings.preferredAudioLang !== 'Original'
+        ? state.settings.preferredAudioLang
+        : undefined;
     const watchPayload = {
       item,
       episode: ep,
       stream,
       allStreams,
-      preferredLanguage: selectedLanguage !== 'all' ? selectedLanguage : undefined,
+      preferredLanguage: selectedLanguage !== 'all' ? selectedLanguage : defaultAudio,
       resumeSec: historyEntry && (!ep || historyEntry.episodeUrl === ep.url) ? historyEntry.positionSec : 0,
     };
     saveLastWatchSession(watchPayload);
