@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import crypto from 'node:crypto';
 
 process.on('uncaughtException', (err) => {
   console.error('[CineHole] Uncaught exception kept alive:', err?.message || err);
@@ -19,6 +20,7 @@ import {
   ensureUserProfileId,
   loadUserProfile,
   updateUserProfile,
+  parseCookieHeader,
 } from './storage.mjs';
 import {
   handleMediaProxy,
@@ -79,7 +81,56 @@ function setCached(key, value, ttlMs) {
   apiCache.set(key, { value, expires: Date.now() + ttlMs });
 }
 
-// ── Health & App State ──────────────────────────────────────────────────────
+// ── First-Visit Human / Bot Protection Gate & Health ─────────────────────────
+
+const BOT_HMAC_SECRET = process.env.BOT_SECRET || crypto.randomBytes(24).toString('hex');
+
+function signToken(payload) {
+  return crypto.createHmac('sha256', BOT_HMAC_SECRET).update(payload).digest('hex').slice(0, 24);
+}
+
+function hasValidHumanCookie(req) {
+  const cookies = parseCookieHeader(req?.headers?.cookie);
+  const val = String(cookies.cinehole_human || '');
+  const parts = val.split('.');
+  if (parts.length !== 2) return false;
+  return signToken(parts[0]) === parts[1];
+}
+
+function requireHumanOnPublicCloud(req, res, next) {
+  if (!process.env.RENDER) return next();
+  if (hasValidHumanCookie(req)) return next();
+  const sfs = String(req.headers['sec-fetch-site'] || '');
+  if (sfs === 'same-origin') return next();
+  res.status(403).json({ error: 'Browser verification required' });
+}
+
+app.get('/api/bot-challenge', (_req, res) => {
+  const a = 3 + Math.floor(Math.random() * 14);
+  const b = 2 + Math.floor(Math.random() * 12);
+  const ts = String(Date.now());
+  const sig = signToken(`${ts}:${a}:${b}`);
+  res.json({ a, b, ts, sig });
+});
+
+app.post('/api/verify-human', (req, res) => {
+  const { a, b, ts, sig, answer } = req.body || {};
+  const ua = String(req.headers['user-agent'] || '');
+  if (!ua || ua.length < 10) {
+    res.status(403).json({ ok: false, error: 'Browser check failed' });
+    return;
+  }
+  const expectedSig = signToken(`${ts}:${a}:${b}`);
+  if (sig !== expectedSig || Number(answer) !== Number(a) + Number(b)) {
+    res.status(403).json({ ok: false, error: 'Verification failed' });
+    return;
+  }
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const cookieVal = `${nonce}.${signToken(nonce)}`;
+  ensureUserProfileId(req, res);
+  res.append('Set-Cookie', `cinehole_human=${cookieVal}; Path=/; Max-Age=2592000; SameSite=Lax`);
+  res.json({ ok: true, humanVerified: true });
+});
 
 app.get('/api/health', (_, res) => {
   res.json({ ok: true, app: 'CineHole', version: '1.0.0' });
@@ -91,6 +142,7 @@ app.get('/api/state', async (req, res) => {
     const [globalState, profile] = await Promise.all([loadState(), loadUserProfile(uid)]);
     res.json({
       ...globalState,
+      humanVerified: hasValidHumanCookie(req),
       bookmarks: profile.bookmarks,
       history: profile.history,
       settings: { ...globalState.settings, ...(profile.settings || {}) },
@@ -648,6 +700,7 @@ app.post('/api/extensions/run', async (req, res) => {
       }
     }
     const data = await invokeSkyPlugin(plugin, fn, args, null, {
+      timeoutMs: fn === 'getHome' ? 4500 : 8000,
       preferences: state.pluginPreferences?.[packageName] || {},
     });
     if (fn === 'getHome' && data) setCached(cacheKey, data, 5 * 60 * 1000);
@@ -668,7 +721,7 @@ function writeSse(res, event, payload) {
   res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
 }
 
-app.get('/api/streams/live', async (req, res) => {
+app.get('/api/streams/live', requireHumanOnPublicCloud, async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -729,7 +782,7 @@ app.post('/api/streams/prewarm', async (req, res) => {
   }
 });
 
-app.get('/api/search/live', async (req, res) => {
+app.get('/api/search/live', requireHumanOnPublicCloud, async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');

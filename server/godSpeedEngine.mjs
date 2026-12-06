@@ -85,7 +85,6 @@ const PRIORITY_NUVIO_IDS = [
   'vixsrc',
   'vidfast',
   'videasy',
-  'vidsrc',
   'cinebros',
   'ds-fusion-movies',
   'movienerds',
@@ -299,19 +298,21 @@ export function rankStreamsList(streams) {
     const bv = b.verified ? 1 : 0;
     if (av !== bv) return bv - av;
 
-    // Fast latency beats ultra-slow 4K; balance speed + quality cleanly
+    // Prioritize universally browser-compatible H.264 HLS/.mp4 over HEVC/H.265/MKV!
     const aSpeed = a.latencyMs ?? 3000;
     const bSpeed = b.latencyMs ?? 3000;
     const aQual = parseQualityScore(a.quality, a.source);
     const bQual = parseQualityScore(b.quality, b.source);
 
-    // Penalty: every 200ms costs 32 points; native .m3u8 / .mp4 starts fastest with zero wait
-    const aRaw = `${a.rawUrl || a.url} ${a.source || ''}`;
-    const bRaw = `${b.rawUrl || b.url} ${b.source || ''}`;
-    const formatBonus = (txt) =>
-      /\.m3u8(\?|$)/i.test(txt) ? 45 : /\.mp4(\?|$)/i.test(txt) ? 25 : /\.(mkv|avi)(\?|$)/i.test(txt) ? -25 : 0;
-    const aScore = aQual - aSpeed * 0.16 + formatBonus(aRaw);
-    const bScore = bQual - bSpeed * 0.16 + formatBonus(bRaw);
+    const aRaw = `${a.rawUrl || a.url} ${a.source || ''} ${a.quality || ''}`;
+    const bRaw = `${b.rawUrl || b.url} ${b.source || ''} ${b.quality || ''}`;
+    const formatBonus = (txt, isHls) => {
+      let bonus = isHls || /\.m3u8(\?|$)/i.test(txt) ? 110 : /\.mp4(\?|$)/i.test(txt) ? 45 : /\.(mkv|avi)(\?|$)/i.test(txt) ? -180 : 0;
+      if (/\/h265\/|[._-]h265|hevc|x265|10bit/i.test(txt)) bonus -= 420;
+      return bonus;
+    };
+    const aScore = aQual - aSpeed * 0.16 + formatBonus(aRaw, a.isHls);
+    const bScore = bQual - bSpeed * 0.16 + formatBonus(bRaw, b.isHls);
     return bScore - aScore;
   });
 }
@@ -620,9 +621,14 @@ async function runSingleStremioStreamLookup(addon, media, season, episode) {
       return [];
     }
     const data = await res.json();
-    // Filter out torrent-only infoHash items that cannot stream natively without a debrid service
+    // Filter out torrent-only infoHash & unconfigured debrid placeholder videos
+    const FAKE_INFO_RX = /real-?debrid|alldebrid|premiumize|torbox|debrid|not[\s._-]*configured|configure|api[\s._-]*key|invalid[\s._-]*token|no[\s._-]*streams/i;
     const playable = (data.streams || [])
-      .filter((s) => s.url && /^https?:\/\//i.test(s.url))
+      .filter((s) => {
+        if (!s.url || !/^https?:\/\//i.test(s.url)) return false;
+        const metaTxt = `${s.name || ''} ${s.title || ''} ${s.description || ''} ${s.url || ''}`;
+        return !FAKE_INFO_RX.test(metaTxt);
+      })
       .map((s) => {
         const hdrs = s.behaviorHints?.proxyHeaders?.request || null;
         return {
@@ -832,29 +838,35 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
     }
     if (unique.length === 0) return;
 
-    const probed = await probeStreamsBatch(unique.slice(0, LOW_MEM_MODE ? 6 : 8), LOW_MEM_MODE ? 6 : 8);
-    if (probed.length === 0) return;
+    // Emit EACH verified mirror the exact millisecond its individual probe succeeds (never wait on slow siblings!)
+    const candidates = unique.slice(0, LOW_MEM_MODE ? 6 : 8);
+    let recordedFastest = false;
+    await Promise.allSettled(
+      candidates.map(async (item) => {
+        const hit = await probeSingleStream(item);
+        if (!hit) return;
 
-    const fastest = probed[0];
-    if (fastest?.providerKey) {
-      void recordProviderStat(fastest.providerKey, {
-        ok: true,
-        latencyMs: fastest.latencyMs,
-        streamCount: probed.length,
-        bestStreamMs: fastest.latencyMs,
-      });
-    }
+        if (!recordedFastest && hit.providerKey) {
+          recordedFastest = true;
+          void recordProviderStat(hit.providerKey, {
+            ok: true,
+            latencyMs: hit.latencyMs,
+            streamCount: 1,
+            bestStreamMs: hit.latencyMs,
+          });
+        }
 
-    accumulated = rankStreamsList([...accumulated, ...probed]);
-    raceEntry.latest = accumulated;
+        accumulated = rankStreamsList([...accumulated, hit]);
+        raceEntry.latest = accumulated;
 
-    // Immediately pre-warm top verified fast stream into RAM so Play starts with 0 buffering!
-    if (accumulated[0] && accumulated[0].url !== prewarmedTopUrl) {
-      prewarmedTopUrl = accumulated[0].url;
-      void prewarmStreamUrl(accumulated[0].url, accumulated[0].headers);
-    }
+        if (accumulated[0] && accumulated[0].url !== prewarmedTopUrl) {
+          prewarmedTopUrl = accumulated[0].url;
+          void prewarmStreamUrl(accumulated[0].url, accumulated[0].headers);
+        }
 
-    broadcast({ type: 'streams', streams: accumulated });
+        broadcast({ type: 'streams', streams: accumulated });
+      }),
+    );
   };
 
   const runBounded = (list, capMs) => {

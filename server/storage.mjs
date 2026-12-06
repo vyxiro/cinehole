@@ -322,6 +322,7 @@ export function isAllowedNuvioScraper(scraper) {
   const url = String(scraper?.url || '');
   if (!id) return false;
   if (/^ms-/i.test(id)) return false;
+  if (/^(vidsrc|hans-24)$/i.test(id)) return false;
   if (/--nuvio--/.test(url)) return false;
   return true;
 }

@@ -11,6 +11,7 @@ import {
   Layers,
   ListVideo,
   Loader2,
+  Lock,
   Maximize,
   Minimize,
   Pause,
@@ -19,6 +20,7 @@ import {
   Ratio,
   RotateCcw,
   RotateCw,
+  Unlock,
   Volume2,
   VolumeX,
   Wrench,
@@ -105,8 +107,11 @@ export function PlayerPage() {
   const [duration, setDuration] = useState(0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [hudVisible, setHudVisible] = useState(true);
+  const [isLocked, setIsLocked] = useState(false);
+  const [unlockHint, setUnlockHint] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [speed, setSpeed] = useState(state?.settings.defaultPlaybackSpeed || 1);
+  const unlockTimerRef = useRef<number | null>(null);
 
   const [hlsLevels, setHlsLevels] = useState<Array<{ index: number; label: string }>>([]);
   const [activeLevel, setActiveLevel] = useState(-1);
@@ -210,33 +215,73 @@ export function PlayerPage() {
     showOsd(clamped === 0 ? 'Muted' : `Volume ${Math.round(clamped * 100)}%${clamped > 1 ? ' (Boost)' : ''}`);
   };
 
-  const tryFailoverOrRemux = (reason: string) => {
+  const tryFailoverOrRemux = (_reason: string) => {
     clearStallTimer();
     if (!activeStream) return false;
-    // If direct/mkv hadn't tried VLC Remux yet, try VLC Remux FIRST before abandoning a high-res link!
+    failedUrlsRef.current.add(activeStream.url);
+    const nextBackup = allStreams.find((s) => s.url && !failedUrlsRef.current.has(s.url));
+    // Prefer switching instantly to another clean H.264/HLS mirror before heavy FFmpeg remux
+    if (nextBackup) {
+      godSpeedApi.prewarm({ url: nextBackup.url, headers: nextBackup.headers });
+      remuxOffsetRef.current = 0;
+      setRemuxTrigger(null);
+      setActiveStream(nextBackup);
+      return true;
+    }
+    // Last resort: try Compatibility Mode (FFmpeg live remux) if all direct backups failed
     if (engineMode === 'direct' && !remuxTrigger) {
-      showOsd('Activating VLC FFmpeg Remux...');
+      showOsd('Switching to compatibility mode...');
       setRemuxTrigger({ startSec: Math.floor(currentTime || routeState?.resumeSec || 0), forceTranscode: false, nonce: Date.now() });
       return true;
     }
-    failedUrlsRef.current.add(activeStream.url);
-    const nextBackup = allStreams.find((s) => s.url && !failedUrlsRef.current.has(s.url));
-    if (!nextBackup) return false;
-    godSpeedApi.prewarm({ url: nextBackup.url, headers: nextBackup.headers });
-    remuxOffsetRef.current = 0;
-    setRemuxTrigger(null);
-    notify('Fast Failover', `${reason} → Switching to ${nextBackup.source}`, 'info');
-    setActiveStream(nextBackup);
-    return true;
+    return false;
   };
 
   const wakeHud = () => {
+    if (isLocked) {
+      setUnlockHint(true);
+      if (unlockTimerRef.current) window.clearTimeout(unlockTimerRef.current);
+      unlockTimerRef.current = window.setTimeout(() => setUnlockHint(false), 2400);
+      return;
+    }
     setHudVisible(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
     hideTimerRef.current = window.setTimeout(() => {
-      if (drawer === 'none') setHudVisible(false);
-    }, 3200);
+      if (drawer === 'none' && playing) setHudVisible(false);
+    }, 2800);
   };
+
+  // Automatically hide controls smoothly after 2.8s whenever playing cleanly
+  useEffect(() => {
+    if (playing && hudVisible && drawer === 'none' && !playerError && !isLocked) {
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = window.setTimeout(() => {
+        setHudVisible(false);
+      }, 2800);
+    }
+    return () => {
+      if (hideTimerRef.current) {
+        window.clearTimeout(hideTimerRef.current);
+      }
+    };
+  }, [playing, hudVisible, drawer, playerError, isLocked]);
+
+  // Sync fullscreen state & unlock screen orientation cleanly when leaving fullscreen (Android/Desktop)
+  useEffect(() => {
+    const onFsChange = () => {
+      const fs = Boolean(document.fullscreenElement);
+      setIsFullscreen(fs);
+      if (!fs) {
+        try {
+          (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
+        } catch {
+          // ignore orientation unlock failure
+        }
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
 
   useEffect(() => {
     setAudioTracks([]);
@@ -607,6 +652,7 @@ export function PlayerPage() {
       const v = videoRef.current;
       if (!v) return;
       wakeHud();
+      if (isLocked) return;
       if (e.code === 'Space' || e.key.toLowerCase() === 'k') {
         e.preventDefault();
         if (v.paused) {
@@ -672,13 +718,34 @@ export function PlayerPage() {
 
   const toggleFullscreen = async () => {
     const el = containerRef.current;
+    const vid = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
     if (!el) return;
     if (!document.fullscreenElement) {
-      await el.requestFullscreen().catch(() => {});
-      setIsFullscreen(true);
+      try {
+        await el.requestFullscreen();
+        setIsFullscreen(true);
+        // Lock to landscape cleanly on Android/mobile Chrome when entering fullscreen!
+        try {
+          await (screen.orientation as { lock?: (o: string) => Promise<void> } | undefined)?.lock?.('landscape');
+        } catch {
+          // ignore on desktop / iOS Safari
+        }
+      } catch {
+        // Fallback for mobile iOS/older WebKit fullscreen video
+        try {
+          vid?.webkitEnterFullscreen?.();
+        } catch {
+          // ignore
+        }
+      }
     } else {
       await document.exitFullscreen().catch(() => {});
       setIsFullscreen(false);
+      try {
+        (screen.orientation as { unlock?: () => void } | undefined)?.unlock?.();
+      } catch {
+        // ignore
+      }
     }
   };
 
@@ -751,10 +818,21 @@ export function PlayerPage() {
     <div
       ref={containerRef}
       className="player-root"
-      onMouseMove={wakeHud}
-      onClick={wakeHud}
+      style={{ cursor: !isLocked && (hudVisible || !playing) ? 'default' : 'none' }}
+      onMouseMove={() => {
+        if (!isLocked) wakeHud();
+      }}
+      onClick={() => {
+        if (isLocked) {
+          wakeHud();
+        } else if (hudVisible && playing && drawer === 'none') {
+          setHudVisible(false);
+        } else {
+          wakeHud();
+        }
+      }}
       onWheel={(e) => {
-        if (drawer !== 'none') return;
+        if (drawer !== 'none' || isLocked) return;
         e.preventDefault();
         applyVolumeGain(volumeGain + (e.deltaY < 0 ? 0.1 : -0.1));
       }}
@@ -823,7 +901,9 @@ export function PlayerPage() {
             setDuration((prev) => Math.max(prev, v.duration + remuxOffsetRef.current));
           }
         }}
-        onDoubleClick={() => void toggleFullscreen()}
+        onDoubleClick={() => {
+          if (!isLocked) void toggleFullscreen();
+        }}
       >
         {selectedSub?.url && (
           <track
@@ -941,55 +1021,98 @@ export function PlayerPage() {
         </button>
       )}
 
-      <div className={`player-hud${hudVisible ? '' : ' hidden'}`} onClick={(e) => e.stopPropagation()}>
+      {isLocked && unlockHint && (
+        <button
+          type="button"
+          className="pill-btn"
+          style={{
+            position: 'absolute',
+            bottom: 36,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 40,
+            background: 'rgba(12, 14, 20, 0.88)',
+            borderColor: 'rgba(255,255,255,0.28)',
+            color: '#fff',
+            padding: '10px 18px',
+            backdropFilter: 'blur(10px)',
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            setIsLocked(false);
+            setUnlockHint(false);
+            setHudVisible(true);
+            showOsd('Unlocked');
+          }}
+        >
+          <Unlock size={16} /> Tap to Unlock Controls
+        </button>
+      )}
+
+      <div className={`player-hud${hudVisible && !isLocked ? '' : ' hidden'}`} onClick={(e) => e.stopPropagation()}>
         {/* Top Bar */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div className="player-top-bar">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
             <button type="button" className="icon-circle" onClick={() => navigate(-1)} aria-label="Back">
               <ArrowLeft size={18} />
             </button>
-            <div>
-              <div style={{ fontWeight: 700, fontSize: 16, color: '#fff' }}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 700, fontSize: 15.5, color: '#fff', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {item.title}
               </div>
               {activeEpisode && (
-                <div style={{ fontSize: 12.5, color: 'rgba(255,255,255,0.75)' }}>
+                <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.75)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   S{activeEpisode.season} · E{activeEpisode.episode} — {activeEpisode.name}
                 </div>
               )}
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div className="player-top-actions">
+            <button
+              type="button"
+              className="pill-btn ghost"
+              title="Lock Screen Controls"
+              onClick={() => {
+                setIsLocked(true);
+                setHudVisible(false);
+                setUnlockHint(true);
+                if (unlockTimerRef.current) window.clearTimeout(unlockTimerRef.current);
+                unlockTimerRef.current = window.setTimeout(() => setUnlockHint(false), 2000);
+              }}
+            >
+              <Lock size={14} /> <span className="player-btn-label">Lock</span>
+            </button>
             {(hlsAudioTracks.length > 1 ||
               audioTracks.length > 1 ||
               allStreams.some((s) => s.isDualAudio || (s.languages && s.languages.length > 0))) && (
               <button type="button" className="pill-btn ghost" onClick={() => setDrawer('audio')}>
                 <AudioLines size={14} />{' '}
-                {hlsAudioTracks.length > 1
-                  ? `Audio (${hlsAudioTracks.length})`
-                  : audioTracks.length > 1
-                    ? `Audio (${audioTracks.length})`
-                    : 'Language'}
+                <span className="player-btn-label">
+                  {hlsAudioTracks.length > 1
+                    ? `Audio (${hlsAudioTracks.length})`
+                    : audioTracks.length > 1
+                      ? `Audio (${audioTracks.length})`
+                      : 'Language'}
+                </span>
               </button>
             )}
             {item.episodes && item.episodes.length > 0 && (
               <button type="button" className="pill-btn ghost" onClick={() => setDrawer('episodes')}>
-                <ListVideo size={15} /> Episodes
+                <ListVideo size={15} /> <span className="player-btn-label">Episodes</span>
               </button>
             )}
             <button type="button" className="pill-btn ghost" onClick={() => setDrawer('sources')}>
-              <Layers size={15} /> Sources ({allStreams.length})
+              <Layers size={15} /> <span className="player-btn-label">Sources ({allStreams.length})</span>
             </button>
           </div>
         </div>
 
         {/* Center Play Pause Tap */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 36 }}>
+        <div className="player-center-controls">
           <button
             type="button"
-            className="icon-circle"
-            style={{ width: 48, height: 48 }}
+            className="icon-circle player-seek-btn"
             onClick={() => {
               seekToTime(currentTime - 10);
               showOsd('-10s');
@@ -1000,8 +1123,8 @@ export function PlayerPage() {
           </button>
           <button
             type="button"
-            className="icon-circle"
-            style={{ width: 68, height: 68, background: 'var(--primary)', borderColor: 'var(--primary)', color: '#fff' }}
+            className="icon-circle player-play-btn"
+            style={{ background: 'var(--primary)', borderColor: 'var(--primary)', color: '#fff' }}
             onClick={togglePlay}
             aria-label={playing ? 'Pause' : 'Play'}
           >
@@ -1009,8 +1132,7 @@ export function PlayerPage() {
           </button>
           <button
             type="button"
-            className="icon-circle"
-            style={{ width: 48, height: 48 }}
+            className="icon-circle player-seek-btn"
             onClick={() => {
               seekToTime(currentTime + 10);
               showOsd('+10s');
@@ -1021,7 +1143,7 @@ export function PlayerPage() {
           </button>
         </div>
 
-        {/* Bottom Scrubber & VLC Controls */}
+        {/* Bottom Scrubber & Clean Controls */}
         <div>
           <div className="vlc-timeline-wrap">
             <div className="vlc-timeline-track">
@@ -1039,8 +1161,8 @@ export function PlayerPage() {
             />
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div className="player-bottom-row">
+            <div className="player-controls-left">
               <button type="button" className="icon-circle" onClick={togglePlay}>
                 {playing ? <Pause size={16} /> : <Play size={16} />}
               </button>
@@ -1055,29 +1177,30 @@ export function PlayerPage() {
               >
                 {muted || volumeGain === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
               </button>
-              <input
-                type="range"
-                min={0}
-                max={2}
-                step={0.05}
-                value={muted ? 0 : volumeGain}
-                onChange={(e) => applyVolumeGain(Number(e.target.value))}
-                style={{ width: 92, accentColor: volumeGain > 1 ? '#f59e0b' : 'var(--primary)' }}
-                title="Volume & VLC 200% Gain Boost"
-              />
-              <span style={{ fontSize: 12, color: volumeGain > 1 ? '#fbbf24' : '#9ca3af', minWidth: 38 }}>
-                {muted ? '0%' : `${Math.round(volumeGain * 100)}%`}
-              </span>
-              <span style={{ fontSize: 13, color: '#e5e7eb', fontVariantNumeric: 'tabular-nums' }}>
+              <div className="player-vol-slider-wrap">
+                <input
+                  type="range"
+                  min={0}
+                  max={2}
+                  step={0.05}
+                  value={muted ? 0 : volumeGain}
+                  onChange={(e) => applyVolumeGain(Number(e.target.value))}
+                  style={{ width: 84, accentColor: volumeGain > 1 ? '#f59e0b' : 'var(--primary)' }}
+                  title="Volume Boost (up to 200%)"
+                />
+                <span style={{ fontSize: 12, color: volumeGain > 1 ? '#fbbf24' : '#9ca3af', minWidth: 36 }}>
+                  {muted ? '0%' : `${Math.round(volumeGain * 100)}%`}
+                </span>
+              </div>
+              <span style={{ fontSize: 12.5, color: '#e5e7eb', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
                 {fmtTime(currentTime)} / {fmtTime(duration)}
               </span>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="player-controls-right no-scrollbar">
               <button
                 type="button"
-                className="pill-btn ghost"
-                style={{ padding: '6px 12px', fontSize: 12.5 }}
+                className="pill-btn ghost player-ctrl-pill"
                 onClick={() => {
                   const order: AspectMode[] = ['contain', 'cover', 'cinema', 'fill'];
                   const next = order[(order.indexOf(aspectMode) + 1) % order.length];
@@ -1086,12 +1209,11 @@ export function PlayerPage() {
                 }}
                 title="Cycle Aspect Ratio (C)"
               >
-                <Ratio size={14} /> {ASPECT_LABELS[aspectMode]}
+                <Ratio size={14} /> <span className="player-btn-label">{ASPECT_LABELS[aspectMode]}</span>
               </button>
               <button
                 type="button"
-                className="pill-btn ghost"
-                style={{ padding: '6px 12px', fontSize: 12.5 }}
+                className="pill-btn ghost player-ctrl-pill"
                 onClick={() => {
                   const speeds = [0.75, 1, 1.25, 1.5, 2];
                   const next = speeds[(speeds.indexOf(speed) + 1) % speeds.length];
@@ -1105,8 +1227,7 @@ export function PlayerPage() {
               {hlsLevels.length > 0 && (
                 <button
                   type="button"
-                  className="pill-btn ghost"
-                  style={{ padding: '6px 12px', fontSize: 12.5 }}
+                  className="pill-btn ghost player-ctrl-pill"
                   onClick={() => setDrawer('quality')}
                 >
                   {activeLevel === -1 ? 'Auto' : hlsLevels.find((l) => l.index === activeLevel)?.label || 'Quality'}
@@ -1114,16 +1235,15 @@ export function PlayerPage() {
               )}
               <button
                 type="button"
-                className="pill-btn ghost"
-                style={{ padding: '6px 12px', fontSize: 12.5 }}
+                className="pill-btn ghost player-ctrl-pill"
                 onClick={() => setDrawer('subtitles')}
               >
-                <Captions size={15} /> Subs ({subtitles.length})
+                <Captions size={15} /> <span className="player-btn-label">Subs ({subtitles.length})</span>
               </button>
-              <button type="button" className="icon-circle" onClick={() => void togglePiP()} title="Picture in Picture">
+              <button type="button" className="icon-circle player-pip-btn" onClick={() => void togglePiP()} title="Picture in Picture">
                 <PictureInPicture2 size={16} />
               </button>
-              <button type="button" className="icon-circle" onClick={() => void toggleFullscreen()} title="Fullscreen (F)">
+              <button type="button" className="icon-circle" onClick={() => void toggleFullscreen()} title="Fullscreen / Landscape (F)">
                 {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}
               </button>
             </div>

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import JSZip from 'jszip';
-import { loadState, PREINSTALLED_ADDONS, ensureUserProfileId, loadUserProfile, updateUserProfile, PROFILES_DIR } from './storage.mjs';
+import { loadState, PREINSTALLED_ADDONS, ensureUserProfileId, loadUserProfile, updateUserProfile, PROFILES_DIR, isAllowedNuvioScraper } from './storage.mjs';
 import { invokeSkyPlugin, resolveRepoUrl } from './skyJsEngine.mjs';
 import { isAllowedPublicUrl, resolveMagicStreamUrl, srtToVtt, getInlineM3u8 } from './proxy.mjs';
 import { ensureMediaIds, rankStreamsList, detectStreamLanguages } from './godSpeedEngine.mjs';
@@ -126,6 +126,7 @@ async function run() {
   assert.equal(profileB.history.length, 0, 'Friend B must never see User A watch history');
   await fs.rm(`${PROFILES_DIR}/test_user_a.json`, { force: true });
   await fs.rm(`${PROFILES_DIR}/test_user_b.json`, { force: true });
+  assert.equal(isAllowedNuvioScraper({ id: 'vidsrc', url: 'https://example.com/vidsrc.js' }), false, 'OOM-leaking vidsrc scraper must be quarantined');
 
   console.log(
     `All CineHole God-Speed + VLC + WASM tests passed! (ext: ${state.extensions.length}, nuvio: ${state.nuvioPlugins.length} across ${state.nuvioRepos.length} repos, addons: ${state.addons.length})`,

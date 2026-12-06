@@ -28,7 +28,12 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 const LOCAL_PROFILE_KEY = 'cinehole_personal_profile_v1';
 
-function readLocalProfile(): { history?: WatchHistoryEntry[]; bookmarks?: MediaItem[]; theme?: 'dark' | 'light' } | null {
+function readLocalProfile(): {
+  history?: WatchHistoryEntry[];
+  bookmarks?: MediaItem[];
+  theme?: 'dark' | 'light';
+  activeExtensionId?: string;
+} | null {
   try {
     const raw = localStorage.getItem(LOCAL_PROFILE_KEY);
     return raw ? JSON.parse(raw) : null;
@@ -45,6 +50,7 @@ function writeLocalProfile(next: AppState) {
         history: next.history || [],
         bookmarks: next.bookmarks || [],
         theme: next.settings?.theme || 'dark',
+        activeExtensionId: next.settings?.activeExtensionId || '',
       }),
     );
   } catch {
@@ -73,15 +79,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     try {
       const s = await stateApi.get();
       const local = readLocalProfile();
-      // Restore visitor's browser history/bookmarks seamlessly if cloud container restarted cleanly
-      if (local && s.history.length === 0 && s.bookmarks.length === 0 && (local.history?.length || local.bookmarks?.length)) {
-        const mergedPatch: Partial<AppState> = {
-          history: local.history || [],
-          bookmarks: local.bookmarks || [],
-          ...(local.theme ? { settings: { ...s.settings, theme: local.theme } } : {}),
+      const patchSettings: Partial<AppSettings> = {};
+      if (local?.theme && local.theme !== s.settings?.theme) patchSettings.theme = local.theme;
+      if (
+        local?.activeExtensionId &&
+        s.extensions.some((e) => e.packageName === local.activeExtensionId) &&
+        local.activeExtensionId !== s.settings?.activeExtensionId
+      ) {
+        patchSettings.activeExtensionId = local.activeExtensionId;
+      }
+
+      const needsRestoreHistory =
+        local && s.history.length === 0 && s.bookmarks.length === 0 && Boolean(local.history?.length || local.bookmarks?.length);
+
+      if (needsRestoreHistory || Object.keys(patchSettings).length > 0) {
+        const mergedSettings = { ...s.settings, ...patchSettings };
+        const mergedState: AppState = {
+          ...s,
+          history: needsRestoreHistory ? local?.history || [] : s.history,
+          bookmarks: needsRestoreHistory ? local?.bookmarks || [] : s.bookmarks,
+          settings: mergedSettings,
         };
-        setState({ ...s, ...mergedPatch });
-        void stateApi.save(mergedPatch).catch(() => {});
+        setState(mergedState);
+        writeLocalProfile(mergedState);
+        void stateApi
+          .save({
+            ...(needsRestoreHistory ? { history: mergedState.history, bookmarks: mergedState.bookmarks } : {}),
+            ...(Object.keys(patchSettings).length > 0 ? { settings: mergedSettings } : {}),
+          })
+          .catch(() => {});
       } else {
         setState(s);
         writeLocalProfile(s);

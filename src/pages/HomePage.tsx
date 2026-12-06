@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Check, ChevronDown, Search as SearchIcon, RefreshCw, X, Trash2 } from 'lucide-react';
+import { Check, ChevronDown, Loader2, Search as SearchIcon, RefreshCw, X, Trash2 } from 'lucide-react';
 import { addonsApi, extensionsApi, normalizeExtensionItem } from '../api/client';
 import { useApp } from '../context/AppContext';
 import type { MediaItem } from '../types';
@@ -8,16 +8,21 @@ import { HeroCarousel } from '../components/HeroCarousel';
 import { ContinueWatchingCard, MediaCard, MediaRow } from '../components/MediaRow';
 import { DisclaimerModal } from '../components/DisclaimerModal';
 
+type FeedSection = { title: string; items: MediaItem[]; badge?: string };
+
+const extHomeCache = new Map<string, { sections: FeedSection[]; trending: MediaItem[] }>();
+let baseFeedCache: { sections: FeedSection[]; hero: MediaItem[] } | null = null;
 let cachedHomeKey = '';
 let cachedHero: MediaItem[] = [];
-let cachedSections: Array<{ title: string; items: MediaItem[]; badge?: string }> = [];
+let cachedSections: FeedSection[] = [];
 
 export function HomePage() {
   const navigate = useNavigate();
   const { state, updateSettings, removeHistoryItem, clearHistory, notify } = useApp();
-  const [sections, setSections] = useState<Array<{ title: string; items: MediaItem[]; badge?: string }>>(cachedSections);
+  const [sections, setSections] = useState<FeedSection[]>(cachedSections);
   const [heroItems, setHeroItems] = useState<MediaItem[]>(cachedHero);
   const [loading, setLoading] = useState(cachedSections.length === 0);
+  const [switchingExt, setSwitchingExt] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [catalogModalOpen, setCatalogModalOpen] = useState(false);
   const [catalogQuery, setCatalogQuery] = useState('');
@@ -35,73 +40,114 @@ export function HomePage() {
       setHeroItems(cachedHero);
       setSections(cachedSections);
       setLoading(false);
+      setSwitchingExt(false);
       return;
     }
+
     if (cachedSections.length === 0) setLoading(true);
+    else setSwitchingExt(true);
     setError(null);
-    const out: Array<{ title: string; items: MediaItem[]; badge?: string }> = [];
+
+    const buildMerged = (extCached: { sections: FeedSection[]; trending: MediaItem[] } | undefined, base: { sections: FeedSection[]; hero: MediaItem[] }) => {
+      const merged = [...(extCached?.sections || []), ...base.sections];
+      const extTrend = extCached?.trending || [];
+      const isCustomExt = activeExt && !activeExt.builtIn && extTrend.length > 0;
+      const nextHero = isCustomExt ? extTrend : base.hero.length > 0 ? base.hero : extTrend;
+      cachedHomeKey = extKey;
+      cachedHero = nextHero;
+      cachedSections = merged;
+      setHeroItems(nextHero);
+      setSections(merged);
+    };
 
     try {
-      const archiveExt = state?.extensions.find(
-        (e) => e.packageName === 'dev.cinehole.archive' && e.enabled !== false && e.packageName !== activeExt?.packageName,
-      );
-      const kitsuAddon = state?.addons.find((a) => a.id === 'community.anime.kitsu' && a.enabled !== false);
-
-      const [extRes, popMovies, popSeries, archiveRes, kitsuRes] = await Promise.allSettled([
-        activeExt && activeExt.enabled !== false
-          ? extensionsApi.run<Record<string, Array<Record<string, unknown>>>>(activeExt.packageName, 'getHome')
-          : Promise.resolve(null),
-        addonsApi.catalog('https://v3-cinemeta.strem.io/manifest.json', 'movie', 'top'),
-        addonsApi.catalog('https://v3-cinemeta.strem.io/manifest.json', 'series', 'top'),
-        archiveExt
-          ? extensionsApi.run<Record<string, Array<Record<string, unknown>>>>(archiveExt.packageName, 'getHome')
-          : Promise.resolve(null),
-        kitsuAddon ? addonsApi.catalog(kitsuAddon.manifestUrl, 'anime', 'kitsu-anime-trending') : Promise.resolve([]),
-      ]);
-
-      let extTrending: MediaItem[] = [];
-      if (extRes.status === 'fulfilled' && extRes.value && typeof extRes.value === 'object' && activeExt) {
-        for (const [k, list] of Object.entries(extRes.value)) {
-          if (!Array.isArray(list) || list.length === 0) continue;
-          const mapped = list.map((r) => normalizeExtensionItem(r, activeExt.packageName));
-          if (k.toLowerCase() === 'trending') extTrending = mapped;
-          out.push({ title: k, items: mapped });
-        }
+      const cachedExt = !forceRefresh ? extHomeCache.get(extKey) : undefined;
+      if (!forceRefresh && cachedExt && baseFeedCache) {
+        buildMerged(cachedExt, baseFeedCache);
+        setLoading(false);
+        setSwitchingExt(false);
+        return;
       }
 
-      if (popMovies.status === 'fulfilled' && popMovies.value.length > 0) {
-        out.push({ title: 'Popular Movies', items: popMovies.value.slice(0, 24) });
-      }
-      if (popSeries.status === 'fulfilled' && popSeries.value.length > 0) {
-        out.push({ title: 'Popular Series', items: popSeries.value.slice(0, 24) });
+      // 1. Fire base catalogs (only once unless refreshed) and selected extension concurrently!
+      const basePromise =
+        !forceRefresh && baseFeedCache
+          ? Promise.resolve(baseFeedCache)
+          : (async () => {
+              const archiveExt = state?.extensions.find(
+                (e) => e.packageName === 'dev.cinehole.archive' && e.enabled !== false && e.packageName !== activeExt?.packageName,
+              );
+              const kitsuAddon = state?.addons.find((a) => a.id === 'community.anime.kitsu' && a.enabled !== false);
+              const [popMovies, popSeries, archiveRes, kitsuRes] = await Promise.allSettled([
+                addonsApi.catalog('https://v3-cinemeta.strem.io/manifest.json', 'movie', 'top'),
+                addonsApi.catalog('https://v3-cinemeta.strem.io/manifest.json', 'series', 'top'),
+                archiveExt
+                  ? extensionsApi.run<Record<string, Array<Record<string, unknown>>>>(archiveExt.packageName, 'getHome')
+                  : Promise.resolve(null),
+                kitsuAddon ? addonsApi.catalog(kitsuAddon.manifestUrl, 'anime', 'kitsu-anime-trending') : Promise.resolve([]),
+              ]);
+              const baseSections: FeedSection[] = [];
+              if (popMovies.status === 'fulfilled' && popMovies.value.length > 0) {
+                baseSections.push({ title: 'Popular Movies', items: popMovies.value.slice(0, 24) });
+              }
+              if (popSeries.status === 'fulfilled' && popSeries.value.length > 0) {
+                baseSections.push({ title: 'Popular Series', items: popSeries.value.slice(0, 24) });
+              }
+              if (archiveRes.status === 'fulfilled' && archiveRes.value && archiveExt) {
+                const firstEntry = Object.entries(archiveRes.value).find(([, list]) => Array.isArray(list) && list.length > 0);
+                if (firstEntry) {
+                  baseSections.push({
+                    title: firstEntry[0],
+                    items: firstEntry[1].map((r) => normalizeExtensionItem(r, archiveExt.packageName)),
+                  });
+                }
+              }
+              if (kitsuRes.status === 'fulfilled' && kitsuRes.value.length > 0) {
+                baseSections.push({ title: 'Trending Anime', items: kitsuRes.value.slice(0, 24) });
+              }
+              const baseObj = {
+                sections: baseSections,
+                hero: popMovies.status === 'fulfilled' ? popMovies.value.slice(0, 8) : [],
+              };
+              baseFeedCache = baseObj;
+              return baseObj;
+            })();
+
+      // Immediately render cached base catalogs so switching extensions feels instant!
+      if (baseFeedCache && cachedSections.length === 0) {
+        buildMerged(cachedExt, baseFeedCache);
+        setLoading(false);
       }
 
-      if (archiveRes.status === 'fulfilled' && archiveRes.value && archiveExt) {
-        const firstEntry = Object.entries(archiveRes.value).find(([, list]) => Array.isArray(list) && list.length > 0);
-        if (firstEntry) {
-          out.push({
-            title: firstEntry[0],
-            items: firstEntry[1].map((r) => normalizeExtensionItem(r, archiveExt.packageName)),
-          });
-        }
-      }
-      if (kitsuRes.status === 'fulfilled' && kitsuRes.value.length > 0) {
-        out.push({ title: 'Trending Anime', items: kitsuRes.value.slice(0, 24) });
-      }
+      const extPromise =
+        activeExt && activeExt.enabled !== false && (!cachedExt || forceRefresh)
+          ? extensionsApi
+              .run<Record<string, Array<Record<string, unknown>>>>(activeExt.packageName, 'getHome')
+              .then((raw) => {
+                const extSecs: FeedSection[] = [];
+                let trending: MediaItem[] = [];
+                if (raw && typeof raw === 'object') {
+                  for (const [k, list] of Object.entries(raw)) {
+                    if (!Array.isArray(list) || list.length === 0) continue;
+                    const mapped = list.map((r) => normalizeExtensionItem(r, activeExt.packageName));
+                    if (k.toLowerCase() === 'trending') trending = mapped;
+                    extSecs.push({ title: k, items: mapped });
+                  }
+                }
+                const entry = { sections: extSecs, trending };
+                extHomeCache.set(extKey, entry);
+                return entry;
+              })
+              .catch(() => ({ sections: [], trending: [] }))
+          : Promise.resolve(cachedExt || { sections: [], trending: [] });
 
-      const cinemetaHero = popMovies.status === 'fulfilled' ? popMovies.value.slice(0, 8) : [];
-      // Show rich Cinemeta movies with HD logos by default, or custom user-installed extension's Trending
-      const isCustomExt = activeExt && !activeExt.builtIn && extTrending.length > 0;
-      const nextHero = isCustomExt ? extTrending : cinemetaHero.length > 0 ? cinemetaHero : extTrending;
-      cachedHomeKey = activeExt?.packageName || '';
-      cachedHero = nextHero;
-      cachedSections = out;
-      setHeroItems(nextHero);
-      setSections(out);
+      const [resolvedBase, resolvedExt] = await Promise.all([basePromise, extPromise]);
+      buildMerged(resolvedExt, resolvedBase);
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setLoading(false);
+      setSwitchingExt(false);
     }
   };
 
@@ -157,7 +203,7 @@ export function HomePage() {
                     }}
                   >
                     <span>{activeExt.name}</span>
-                    <ChevronDown size={14} />
+                    {switchingExt ? <Loader2 size={13} className="spin" /> : <ChevronDown size={14} />}
                   </button>
                 )}
               </div>
