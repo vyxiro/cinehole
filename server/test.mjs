@@ -4,7 +4,7 @@ import JSZip from 'jszip';
 import { loadState, PREINSTALLED_ADDONS, ensureUserProfileId, loadUserProfile, updateUserProfile, PROFILES_DIR, isAllowedNuvioScraper } from './storage.mjs';
 import { invokeSkyPlugin, resolveRepoUrl } from './skyJsEngine.mjs';
 import { isAllowedPublicUrl, resolveMagicStreamUrl, srtToVtt, getInlineM3u8 } from './proxy.mjs';
-import { ensureMediaIds, rankStreamsList, detectStreamLanguages } from './godSpeedEngine.mjs';
+import { ensureMediaIds, rankStreamsList, detectStreamLanguages, scoreTitleMatch } from './godSpeedEngine.mjs';
 import { findFfmpegBins, inspectMediaStream } from './vlcEngine.mjs';
 import { handlePosterProxy } from './posterProxy.mjs';
 
@@ -109,6 +109,11 @@ async function run() {
   });
   assert.deepEqual(movieNerdsHindi.languages, ['Hindi'], 'Only 🔊 hi must be extracted as audio, never 💬 subtitle languages');
   assert.equal(movieNerdsHindi.isDualAudio, false, 'Single-audio 🔊 hi stream must not claim Dual Audio');
+
+  // Verify strict title + year matching rejects unrelated/older prefix collisions
+  assert.ok(scoreTitleMatch('Spider-Man: Brand New Day', 'Spider-Man: Brand New Day', 2026, 2026) >= 100);
+  assert.ok(scoreTitleMatch('Spider', 'Spider-Man: Brand New Day', 2017, 2026) < 55, 'Must reject Spider/Spyder 2017 for Spider-Man: Brand New Day 2026');
+  assert.ok(scoreTitleMatch('Spider-Man', 'Spider-Man: Brand New Day', 2002, 2026) < 55, 'Must reject Spider-Man 2002 for Spider-Man: Brand New Day 2026');
 
   // Verify Poster Proxy SSRF block + SVG fallback status 200 (zero 404 console spam)
   let ssrfCode = 0;

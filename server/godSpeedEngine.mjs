@@ -577,15 +577,47 @@ function normalizeSkyStreamList(rawStreams, plugin) {
     }));
 }
 
-function scoreTitleMatch(candidateTitle, targetTitle) {
-  const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g, '').trim();
+export function scoreTitleMatch(candidateTitle, targetTitle, candidateYear = null, targetYear = null) {
+  const norm = (s) =>
+    String(s || '')
+      .toLowerCase()
+      .replace(/['’]/g, '')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
   const a = norm(candidateTitle);
   const b = norm(targetTitle);
   if (!a || !b) return 0;
-  if (a === b) return 100;
-  if (a.startsWith(b) || b.startsWith(a)) return 80;
-  if (a.includes(b)) return 60;
-  return 20;
+
+  let base = 0;
+  if (a === b) {
+    base = 100;
+  } else {
+    const aTokens = a.split(' ').filter(Boolean);
+    const bTokens = b.split(' ').filter(Boolean);
+    const aSet = new Set(aTokens);
+    const bSet = new Set(bTokens);
+    let overlap = 0;
+    for (const t of bSet) {
+      if (aSet.has(t)) overlap++;
+    }
+    const f1 = (2 * overlap) / Math.max(1, aSet.size + bSet.size);
+    if (f1 >= 0.99) base = 96;
+    else if (a.includes(b) || b.includes(a)) base = Math.round(f1 * 90);
+    else base = Math.round(f1 * 80);
+  }
+
+  // Year guard: reject remakes / unrelated titles with mismatched release years
+  const cYear = Number(String(candidateYear || '').match(/\b(19|20)\d{2}\b/)?.[0] || 0);
+  const tYear = Number(String(targetYear || '').match(/\b(19|20)\d{2}\b/)?.[0] || 0);
+  if (cYear && tYear) {
+    const diff = Math.abs(cYear - tYear);
+    if (diff === 0) base += 18;
+    else if (diff === 1) base += 8;
+    else if (diff >= 2) base -= 55;
+  }
+
+  return base;
 }
 
 async function runSingleSkyStreamLookup(plugin, media, season, episode, prefsMap) {
@@ -612,9 +644,13 @@ async function runSingleSkyStreamLookup(plugin, media, season, episode, prefsMap
         await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: 0 });
         return [];
       }
-      hits.sort((a, b) => scoreTitleMatch(b.title, media.title) - scoreTitleMatch(a.title, media.title));
+      hits.sort(
+        (a, b) =>
+          scoreTitleMatch(b.title, media.title, b.year, media.year) -
+          scoreTitleMatch(a.title, media.title, a.year, media.year),
+      );
       const bestHit = hits[0];
-      if (!bestHit || scoreTitleMatch(bestHit.title, media.title) < 40) {
+      if (!bestHit || scoreTitleMatch(bestHit.title, media.title, bestHit.year, media.year) < 55) {
         await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: 0 });
         return [];
       }
