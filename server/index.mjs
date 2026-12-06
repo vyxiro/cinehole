@@ -136,17 +136,44 @@ app.get('/api/health', (_, res) => {
   res.json({ ok: true, app: 'CineHole', version: '1.0.0' });
 });
 
+function buildClientStatePayload(globalState, profile, req) {
+  return {
+    ...globalState,
+    humanVerified: hasValidHumanCookie(req),
+    addons: (globalState.addons || []).map((a) => ({
+      id: a.id,
+      name: a.name,
+      manifestUrl: a.manifestUrl,
+      types: a.types,
+      catalogs: a.catalogs,
+      enabled: a.enabled,
+    })),
+    extensions: (globalState.extensions || []).map((e) => ({
+      id: e.id,
+      packageName: e.packageName,
+      name: e.name,
+      version: e.version,
+      description: e.description,
+      icon: e.icon,
+      types: e.types,
+      categories: e.categories,
+      enabled: e.enabled,
+      builtIn: e.builtIn,
+    })),
+    repositories: [],
+    nuvioPlugins: [],
+    bookmarks: profile.bookmarks,
+    history: profile.history,
+    settings: { ...globalState.settings, ...(profile.settings || {}) },
+  };
+}
+
 app.get('/api/state', async (req, res) => {
   try {
+    res.setHeader('Cache-Control', 'no-store');
     const uid = ensureUserProfileId(req, res);
     const [globalState, profile] = await Promise.all([loadState(), loadUserProfile(uid)]);
-    res.json({
-      ...globalState,
-      humanVerified: hasValidHumanCookie(req),
-      bookmarks: profile.bookmarks,
-      history: profile.history,
-      settings: { ...globalState.settings, ...(profile.settings || {}) },
-    });
+    res.json(buildClientStatePayload(globalState, profile, req));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -200,12 +227,8 @@ app.put('/api/state', async (req, res) => {
       });
     }
 
-    res.json({
-      ...globalState,
-      bookmarks: profile.bookmarks,
-      history: profile.history,
-      settings: { ...globalState.settings, ...(profile.settings || {}) },
-    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildClientStatePayload(globalState, profile, req));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1128,9 +1151,20 @@ app.get('/api/skip', async (req, res) => {
 const distDir = path.join(ROOT_DIR, 'dist');
 try {
   await fs.access(path.join(distDir, 'index.html'));
-  app.use(express.static(distDir));
+  app.use(
+    express.static(distDir, {
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+          res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+      },
+    }),
+  );
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api/')) return next();
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.sendFile(path.join(distDir, 'index.html'));
   });
 } catch {

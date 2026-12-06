@@ -385,10 +385,18 @@ export function DetailsPage() {
       const duals = rankedStreams.filter((s) => s.isDualAudio || (s.languages && s.languages.length >= 2));
       return duals.length > 0 ? duals : rankedStreams;
     }
-    const matching = rankedStreams.filter(
-      (s) => s.languages?.includes(selectedLanguage) || s.isDualAudio,
-    );
-    return matching.length > 0 ? matching : rankedStreams;
+    const exact = rankedStreams.filter((s) => s.languages?.includes(selectedLanguage));
+    const pool =
+      exact.length > 0
+        ? exact
+        : rankedStreams.filter((s) => s.isDualAudio && (!s.languages || s.languages.length === 0));
+    if (pool.length === 0) return rankedStreams;
+    // Always prioritize single-language mirrors matching the chosen language ahead of Dual Audio files
+    return [...pool].sort((a, b) => {
+      const aPure = !a.isDualAudio && a.languages?.[0] === selectedLanguage ? 1 : 0;
+      const bPure = !b.isDualAudio && b.languages?.[0] === selectedLanguage ? 1 : 0;
+      return bPure - aPure;
+    });
   }, [rankedStreams, selectedLanguage]);
 
   const filteredSources = useMemo(() => {
@@ -452,6 +460,7 @@ export function DetailsPage() {
         episode: ep,
         stream,
         allStreams,
+        preferredLanguage: selectedLanguage !== 'all' ? selectedLanguage : undefined,
         resumeSec: historyEntry && (!ep || historyEntry.episodeUrl === ep.url) ? historyEntry.positionSec : 0,
       },
     });

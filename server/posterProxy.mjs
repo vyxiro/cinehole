@@ -83,7 +83,7 @@ function cacheSet(key, value) {
   posterCache.set(key, { ...value, ts: Date.now() });
 }
 
-async function fetchImageBytes(url, timeoutMs = 2800) {
+async function fetchImageBytes(url, timeoutMs = 1700) {
   if (!url || !isAllowedPublicUrl(url)) return null;
   try {
     const res = await undiciFetch(url, {
@@ -112,14 +112,14 @@ async function fetchImdbSuggestionPoster(imdbId) {
     const r = await undiciFetch(`https://v3.sg.media-imdb.com/suggestion/${prefix}/${imdbId}.json`, {
       dispatcher: posterPool,
       headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(1700),
     });
     if (!r.ok) return null;
     const data = await r.json();
     const imgUrl = data?.d?.[0]?.i?.imageUrl;
     if (!imgUrl) return null;
     const sized = String(imgUrl).replace(/_V1_\./i, '_V1_SX420.');
-    return await fetchImageBytes(sized, 2800);
+    return await fetchImageBytes(sized, 1700);
   } catch {
     return null;
   }
@@ -149,31 +149,43 @@ export async function handlePosterProxy(req, res) {
     return;
   }
 
-  let resolved = null;
-
-  // 1. Try primary URL upstream
+  // Race primary + metahub medium + IMDb CDN concurrently so fast posters arrive in ~150-400ms
+  const raceAttempts = [];
   if (rawUrl) {
-    resolved = await fetchImageBytes(rawUrl, 2400);
-    if (resolved) resolved.source = 'UPSTREAM';
+    raceAttempts.push(
+      fetchImageBytes(rawUrl, 1600).then((r) => {
+        if (!r) throw new Error('miss');
+        return { ...r, source: 'UPSTREAM' };
+      }),
+    );
   }
-
-  // 2. Fallback to images.metahub.space medium variant if original wasn't already that
-  if (!resolved && imdbId) {
+  if (imdbId) {
     const metaAlt = `https://images.metahub.space/${metaPath}/medium/${imdbId}/img`;
     if (metaAlt !== rawUrl) {
-      resolved = await fetchImageBytes(metaAlt, 2200);
-      if (resolved) resolved.source = 'METAHUB_ALT';
+      raceAttempts.push(
+        fetchImageBytes(metaAlt, 1600).then((r) => {
+          if (!r) throw new Error('miss');
+          return { ...r, source: 'METAHUB_ALT' };
+        }),
+      );
+    }
+    if (kind !== 'logo') {
+      raceAttempts.push(
+        fetchImdbSuggestionPoster(imdbId).then((r) => {
+          if (!r) throw new Error('miss');
+          return { ...r, source: 'IMDB_AMAZON' };
+        }),
+      );
     }
   }
 
-  // 3. For posters/banners, also try IMDb Suggestion poster (m.media-amazon.com)
-  if (!resolved && imdbId && kind !== 'logo') {
-    resolved = await fetchImdbSuggestionPoster(imdbId);
-    if (resolved) resolved.source = 'IMDB_AMAZON';
+  let resolved = null;
+  if (raceAttempts.length > 0) {
+    resolved = await Promise.any(raceAttempts).catch(() => null);
   }
 
-  // 4. For missing logo/banner return 200 1x1 transparent PNG (client swaps to crisp heading);
-  //    for missing poster return 200 SVG card — Chrome DevTools NEVER sees 404s!
+  // For missing logo/banner return 200 1x1 transparent PNG (client swaps to crisp heading);
+  // for missing poster return 200 SVG card — Chrome DevTools NEVER sees 404s!
   if (!resolved) {
     if (kind === 'logo' || kind === 'banner') {
       resolved = {

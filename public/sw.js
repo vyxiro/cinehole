@@ -1,4 +1,4 @@
-const CACHE_NAME = 'cinehole-shell-v3';
+const CACHE_NAME = 'cinehole-shell-v5';
 const PRECACHE = ['/', '/logo.png', '/favicon.png', '/manifest.webmanifest', '/wasm/cinehole_core.wasm'];
 
 self.addEventListener('install', (event) => {
@@ -27,10 +27,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Navigation requests: network first with cached index fallback
+  // Navigation requests: always fetch fresh index.html (no-store) with cached fallback
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: 'no-store' })
         .then((res) => {
           const clone = res.clone();
           caches.open(CACHE_NAME).then((c) => c.put(req, clone)).catch(() => {});

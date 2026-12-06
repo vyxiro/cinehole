@@ -55,6 +55,7 @@ export function MediaCard({
             alt={item.title}
             className="media-poster"
             loading="lazy"
+            decoding="async"
             onError={() => {
               if (!fallbackSrc && !effectiveSrc.startsWith('/api/poster')) {
                 setFallbackSrc(
@@ -106,7 +107,7 @@ export function ContinueWatchingCard({
   return (
     <div className="cw-card" onClick={() => onOpen(entry.item)}>
       {entry.item.posterUrl ? (
-        <img src={entry.item.posterUrl} alt={entry.item.title} className="cw-poster" />
+        <img src={entry.item.posterUrl} alt={entry.item.title} className="cw-poster" loading="lazy" decoding="async" />
       ) : (
         <div className="cw-poster" style={{ display: 'grid', placeItems: 'center' }}>
           <Film size={22} />

@@ -15,6 +15,53 @@ let baseFeedCache: { sections: FeedSection[]; hero: MediaItem[] } | null = null;
 let cachedHomeKey = '';
 let cachedHero: MediaItem[] = [];
 let cachedSections: FeedSection[] = [];
+const refreshedKeysInSession = new Set<string>();
+
+const HOME_SNAPSHOT_KEY = 'cinehole_home_snapshot_v1';
+
+interface HomeSnapshot {
+  extKey: string;
+  hero: MediaItem[];
+  sections: FeedSection[];
+}
+
+function loadHomeSnapshot(): HomeSnapshot | null {
+  try {
+    const raw = localStorage.getItem(HOME_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as HomeSnapshot;
+    if (parsed && Array.isArray(parsed.sections) && parsed.sections.length > 0) {
+      return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function saveHomeSnapshot(snapshot: HomeSnapshot) {
+  try {
+    // Cap each section to 20 items in snapshot to stay well under localStorage limits
+    const compact: HomeSnapshot = {
+      extKey: snapshot.extKey,
+      hero: snapshot.hero.slice(0, 8),
+      sections: snapshot.sections.map((s) => ({ ...s, items: s.items.slice(0, 20) })),
+    };
+    localStorage.setItem(HOME_SNAPSHOT_KEY, JSON.stringify(compact));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+// Hydrate module memory synchronously on cold reload so first paint renders posters immediately
+if (cachedSections.length === 0) {
+  const snap = loadHomeSnapshot();
+  if (snap) {
+    cachedHomeKey = snap.extKey || '';
+    cachedHero = snap.hero || [];
+    cachedSections = snap.sections || [];
+  }
+}
 
 export function HomePage() {
   const navigate = useNavigate();
@@ -36,7 +83,8 @@ export function HomePage() {
 
   const loadFeed = async (forceRefresh = false) => {
     const extKey = activeExt?.packageName || '';
-    if (!forceRefresh && cachedHomeKey === extKey && cachedSections.length > 0) {
+    const alreadyFreshInSession = !forceRefresh && refreshedKeysInSession.has(extKey) && cachedHomeKey === extKey && cachedSections.length > 0;
+    if (alreadyFreshInSession) {
       setHeroItems(cachedHero);
       setSections(cachedSections);
       setLoading(false);
@@ -45,7 +93,7 @@ export function HomePage() {
     }
 
     if (cachedSections.length === 0) setLoading(true);
-    else setSwitchingExt(true);
+    else if (forceRefresh || (cachedHomeKey && cachedHomeKey !== extKey)) setSwitchingExt(true);
     setError(null);
 
     const buildMerged = (extCached: { sections: FeedSection[]; trending: MediaItem[] } | undefined, base: { sections: FeedSection[]; hero: MediaItem[] }) => {
@@ -58,12 +106,16 @@ export function HomePage() {
       cachedSections = merged;
       setHeroItems(nextHero);
       setSections(merged);
+      if (merged.length > 0) {
+        saveHomeSnapshot({ extKey, hero: nextHero, sections: merged });
+      }
     };
 
     try {
       const cachedExt = !forceRefresh ? extHomeCache.get(extKey) : undefined;
       if (!forceRefresh && cachedExt && baseFeedCache) {
         buildMerged(cachedExt, baseFeedCache);
+        refreshedKeysInSession.add(extKey);
         setLoading(false);
         setSwitchingExt(false);
         return;
@@ -142,6 +194,7 @@ export function HomePage() {
           : Promise.resolve(cachedExt || { sections: [], trending: [] });
 
       const [resolvedBase, resolvedExt] = await Promise.all([basePromise, extPromise]);
+      refreshedKeysInSession.add(extKey);
       buildMerged(resolvedExt, resolvedBase);
     } catch (err) {
       setError((err as Error).message);
