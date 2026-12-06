@@ -697,3 +697,40 @@ export function enrichStreamLanguages(stream: StreamSource, titleHint?: string):
     isDualAudio: Boolean(stream.isDualAudio || explicitDual || languages.length >= 2),
   };
 }
+
+export interface WatchSessionSnapshot {
+  item: MediaItem;
+  episode?: Episode;
+  stream: StreamSource;
+  allStreams?: StreamSource[];
+  preferredLanguage?: string;
+  resumeSec?: number;
+  savedAt: number;
+}
+
+const LAST_WATCH_SESSION_KEY = 'cinehole_last_watch_session_v1';
+
+export function saveLastWatchSession(session: Omit<WatchSessionSnapshot, 'savedAt'>) {
+  try {
+    const compact: WatchSessionSnapshot = {
+      ...session,
+      allStreams: session.allStreams ? session.allStreams.slice(0, 25) : undefined,
+      savedAt: Date.now(),
+    };
+    localStorage.setItem(LAST_WATCH_SESSION_KEY, JSON.stringify(compact));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadLastWatchSession(): WatchSessionSnapshot | null {
+  try {
+    const raw = localStorage.getItem(LAST_WATCH_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as WatchSessionSnapshot;
+    if (!parsed || !parsed.item || !parsed.stream?.url) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}

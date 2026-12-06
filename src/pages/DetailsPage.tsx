@@ -26,6 +26,7 @@ import {
   normalizeAnilistItem,
   normalizeExtensionItem,
   normalizeTmdbItem,
+  saveLastWatchSession,
   tmdbApi,
 } from '../api/client';
 import { useApp } from '../context/AppContext';
@@ -454,16 +455,16 @@ export function DetailsPage() {
 
   const launchStream = (stream: StreamSource, allStreams: StreamSource[], ep?: Episode) => {
     setActiveSourcePicker(null);
-    navigate('/watch', {
-      state: {
-        item,
-        episode: ep,
-        stream,
-        allStreams,
-        preferredLanguage: selectedLanguage !== 'all' ? selectedLanguage : undefined,
-        resumeSec: historyEntry && (!ep || historyEntry.episodeUrl === ep.url) ? historyEntry.positionSec : 0,
-      },
-    });
+    const watchPayload = {
+      item,
+      episode: ep,
+      stream,
+      allStreams,
+      preferredLanguage: selectedLanguage !== 'all' ? selectedLanguage : undefined,
+      resumeSec: historyEntry && (!ep || historyEntry.episodeUrl === ep.url) ? historyEntry.positionSec : 0,
+    };
+    saveLastWatchSession(watchPayload);
+    navigate('/watch', { state: watchPayload });
   };
 
   return (

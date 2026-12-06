@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
 import {
@@ -26,7 +26,16 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { addonsApi, enrichStreamLanguages, godSpeedApi, skipApi, subtitleApi, vlcApi } from '../api/client';
+import {
+  addonsApi,
+  enrichStreamLanguages,
+  godSpeedApi,
+  loadLastWatchSession,
+  saveLastWatchSession,
+  skipApi,
+  subtitleApi,
+  vlcApi,
+} from '../api/client';
 import { useApp } from '../context/AppContext';
 import type { Episode, MediaItem, SkipSegment, StreamSource, SubtitleTrack } from '../types';
 
@@ -117,7 +126,16 @@ function getEngineLabel(mode: EngineMode): string {
 export function PlayerPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const routeState = location.state as PlayerRouteState | null;
+  const rawRouteState = location.state as PlayerRouteState | null;
+  const fallbackSessionRef = useRef(rawRouteState?.item && rawRouteState?.stream ? null : loadLastWatchSession());
+  const savedFallback = fallbackSessionRef.current;
+  const fallbackExpired = Boolean(savedFallback && Date.now() - savedFallback.savedAt > 6 * 3600 * 1000);
+  const effectiveState: PlayerRouteState | null =
+    rawRouteState?.item && rawRouteState?.stream
+      ? rawRouteState
+      : savedFallback && !fallbackExpired
+        ? savedFallback
+        : null;
   const { state, recordWatchProgress, notify } = useApp();
 
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -138,8 +156,8 @@ export function PlayerPage() {
   const remuxOffsetRef = useRef<number>(0);
   const switchResumeSecRef = useRef<number | null>(null);
 
-  const [activeStream, setActiveStream] = useState<StreamSource | null>(routeState?.stream || null);
-  const [activeEpisode, setActiveEpisode] = useState<Episode | undefined>(routeState?.episode);
+  const [activeStream, setActiveStream] = useState<StreamSource | null>(effectiveState?.stream || null);
+  const [activeEpisode, setActiveEpisode] = useState<Episode | undefined>(effectiveState?.episode);
   const [engineMode, setEngineMode] = useState<EngineMode>('direct');
   const [buffering, setBuffering] = useState(true);
   const [playing, setPlaying] = useState(false);
@@ -167,7 +185,7 @@ export function PlayerPage() {
   const [activeAudioIndex, setActiveAudioIndex] = useState(0);
   const [hlsAudioTracks, setHlsAudioTracks] = useState<Array<{ index: number; title: string; lang: string }>>([]);
   const [activeHlsAudioIndex, setActiveHlsAudioIndex] = useState(0);
-  const [selectedPreferredLang, setSelectedPreferredLang] = useState<string>(routeState?.preferredLanguage || '');
+  const [selectedPreferredLang, setSelectedPreferredLang] = useState<string>(effectiveState?.preferredLanguage || '');
   const manualAudioOverrideRef = useRef(false);
   const [codecSummary, setCodecSummary] = useState<{ video?: string; audio?: string; res?: string }>({});
   const [showStats, setShowStats] = useState(false);
@@ -178,11 +196,11 @@ export function PlayerPage() {
     null,
   );
 
-  const item = routeState?.item;
+  const item = effectiveState?.item;
   const allStreams = useMemo(() => {
-    const raw = routeState?.allStreams || (activeStream ? [activeStream] : []);
+    const raw = effectiveState?.allStreams || (activeStream ? [activeStream] : []);
     return raw.map((s) => enrichStreamLanguages(s, item?.title));
-  }, [routeState?.allStreams, activeStream, item?.title]);
+  }, [effectiveState?.allStreams, activeStream, item?.title]);
 
   const activeStreamEnriched = useMemo(
     () => (activeStream ? enrichStreamLanguages(activeStream, item?.title) : null),
@@ -328,7 +346,7 @@ export function PlayerPage() {
     // Last resort: try Compatibility Mode (FFmpeg live remux) if all direct backups failed
     if (engineMode === 'direct' && !remuxTrigger) {
       showOsd('Switching to compatibility mode...');
-      setRemuxTrigger({ startSec: Math.floor(currentTime || routeState?.resumeSec || 0), forceTranscode: false, nonce: Date.now() });
+      setRemuxTrigger({ startSec: Math.floor(currentTime || effectiveState?.resumeSec || 0), forceTranscode: false, nonce: Date.now() });
       return true;
     }
     return false;
@@ -548,7 +566,7 @@ export function PlayerPage() {
       }
 
       // Path B: Adaptive HLS (.m3u8)
-      const desiredResume = switchResumeSecRef.current ?? (routeState?.resumeSec || 0);
+      const desiredResume = switchResumeSecRef.current ?? (effectiveState?.resumeSec || 0);
       if (looksLikeHls) {
         remuxOffsetRef.current = 0;
         startPlayWithHls(rawOrProxy, desiredResume, false);
@@ -599,7 +617,7 @@ export function PlayerPage() {
           }
           if (probe.durationSec) setDuration(probe.durationSec);
           if (probe.needsRemux) {
-            setRemuxTrigger({ startSec: Math.floor(routeState?.resumeSec || 0), forceTranscode: false, nonce: Date.now() });
+            setRemuxTrigger({ startSec: Math.floor(effectiveState?.resumeSec || 0), forceTranscode: false, nonce: Date.now() });
             return;
           }
         } catch {
@@ -730,6 +748,19 @@ export function PlayerPage() {
       .catch(() => {});
   }, [item, activeEpisode, activeStream?.url]);
 
+  // Persist active watch session so reopening the tab/PWA resumes smoothly instead of losing state
+  useEffect(() => {
+    if (!item || !activeStream) return;
+    saveLastWatchSession({
+      item,
+      episode: activeEpisode,
+      stream: activeStream,
+      allStreams,
+      preferredLanguage: selectedPreferredLang || undefined,
+      resumeSec: Math.floor(currentTime || effectiveState?.resumeSec || 0),
+    });
+  }, [item, activeEpisode, activeStream, allStreams, selectedPreferredLang]);
+
   // Save Watch Progress
   useEffect(() => {
     if (!item) return;
@@ -738,6 +769,17 @@ export function PlayerPage() {
       const effTime = remuxOffsetRef.current + (v?.currentTime || 0);
       const effDur = duration || v?.duration || 0;
       if (!v || !effDur || effTime < 2) return;
+      const pos = Math.floor(effTime);
+      if (activeStream) {
+        saveLastWatchSession({
+          item,
+          episode: activeEpisode,
+          stream: activeStream,
+          allStreams,
+          preferredLanguage: selectedPreferredLang || undefined,
+          resumeSec: pos,
+        });
+      }
       void recordWatchProgress({
         id: item.id,
         item,
@@ -745,12 +787,12 @@ export function PlayerPage() {
         episodeTitle: activeEpisode?.name,
         season: activeEpisode?.season,
         episode: activeEpisode?.episode,
-        positionSec: Math.floor(effTime),
+        positionSec: pos,
         durationSec: Math.floor(effDur),
       });
     }, 5000);
     return () => window.clearInterval(id);
-  }, [item, activeEpisode, duration, recordWatchProgress]);
+  }, [item, activeEpisode, activeStream, allStreams, selectedPreferredLang, duration, recordWatchProgress]);
 
   const seekToTime = (targetSec: number) => {
     const clamped = Math.max(0, Math.min(duration || 10000, targetSec));
@@ -921,16 +963,16 @@ export function PlayerPage() {
   };
 
   if (!item || !activeStream) {
-    return (
-      <div className="page-pad">
-        <button type="button" className="pill-btn" onClick={() => navigate('/home')}>
-          <ArrowLeft size={16} /> Back Home
-        </button>
-        <div className="panel" style={{ marginTop: 20 }}>
-          No active stream selected. Choose a title and stream to start watching.
-        </div>
-      </div>
-    );
+    if (fallbackExpired && savedFallback?.item) {
+      return (
+        <Navigate
+          to={`/details/${encodeURIComponent(savedFallback.item.id)}`}
+          state={{ item: savedFallback.item }}
+          replace
+        />
+      );
+    }
+    return <Navigate to="/home" replace />;
   }
 
   const activeSkip = skipSegments.find((seg) => currentTime >= seg.startSec && currentTime < seg.endSec - 1);
@@ -1182,7 +1224,20 @@ export function PlayerPage() {
         {/* Top Bar */}
         <div className="player-top-bar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-            <button type="button" className="icon-circle" onClick={() => navigate(-1)} aria-label="Back">
+            <button
+              type="button"
+              className="icon-circle"
+              onClick={() => {
+                if (window.history.length > 2) {
+                  navigate(-1);
+                } else if (item) {
+                  navigate(`/details/${encodeURIComponent(item.id)}`, { state: { item } });
+                } else {
+                  navigate('/home');
+                }
+              }}
+              aria-label="Back"
+            >
               <ArrowLeft size={18} />
             </button>
             <div style={{ minWidth: 0 }}>
