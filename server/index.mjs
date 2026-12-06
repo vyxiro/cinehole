@@ -625,17 +625,18 @@ app.delete('/api/extensions/:packageName', async (req, res) => {
 });
 
 app.post('/api/extensions/run', async (req, res) => {
+  const { packageName, fn, args = [] } = req.body || {};
+  const arrayFns = new Set(['search', 'loadStreams', 'getProviders']);
   try {
-    const { packageName, fn, args = [] } = req.body || {};
     const state = await loadState();
     const plugin = state.extensions.find((e) => e.packageName === packageName);
     if (!plugin) {
-      res.status(404).json({ error: `Extension "${packageName}" not found` });
+      res.status(404).json({ ok: false, data: arrayFns.has(fn) ? [] : null, error: `Extension "${packageName}" not found` });
       return;
     }
     const allowed = new Set(['getHome', 'search', 'load', 'loadStreams', 'getProviders', 'getSettings']);
     if (!allowed.has(fn)) {
-      res.status(400).json({ error: `Disallowed plugin function: ${fn}` });
+      res.status(400).json({ ok: false, data: null, error: `Disallowed plugin function: ${fn}` });
       return;
     }
     const cacheKey = `ext:${packageName}:${fn}:${JSON.stringify(args)}`;
@@ -652,11 +653,11 @@ app.post('/api/extensions/run', async (req, res) => {
     if (fn === 'getHome' && data) setCached(cacheKey, data, 5 * 60 * 1000);
     res.json({ ok: true, data });
   } catch (err) {
-    if (req.body?.fn === 'getHome') {
-      res.json({ ok: false, data: null, error: err.message });
-    } else {
-      res.status(500).json({ error: err.message });
-    }
+    res.json({
+      ok: false,
+      data: arrayFns.has(fn) ? [] : null,
+      error: err?.message || 'Extension call failed',
+    });
   }
 });
 

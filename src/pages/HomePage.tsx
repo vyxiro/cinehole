@@ -276,6 +276,19 @@ export function HomePage() {
                     ext.enabled !== false &&
                     (!catalogQuery.trim() || ext.name.toLowerCase().includes(catalogQuery.trim().toLowerCase())),
                 )
+                .sort((a, b) => {
+                  const FEATURED = [
+                    'com.igris.repo.cinestream',
+                    'com.kaleo.castletv',
+                    'com.netmirror.skystream',
+                    'dev.cinehole.showcase',
+                    'dev.cinehole.archive',
+                  ];
+                  const ia = FEATURED.indexOf(a.packageName);
+                  const ib = FEATURED.indexOf(b.packageName);
+                  if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+                  return a.name.localeCompare(b.name);
+                })
                 .map((ext) => {
                   const selected = ext.packageName === activeExt?.packageName;
                   return (
