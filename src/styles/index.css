@@ -92,12 +92,20 @@
   box-sizing: border-box;
 }
 
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 html,
 body,
 #root {
   margin: 0;
   padding: 0;
   min-height: 100%;
+  max-width: 100%;
+  overflow-x: clip;
   background: var(--bg);
   color: var(--text);
   font-family: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -142,7 +150,9 @@ textarea {
 /* App Shell & SkyStream Rail */
 .app-shell {
   display: flex;
-  min-height: 100vh;
+  min-height: 100dvh;
+  max-width: 100%;
+  overflow-x: clip;
   background: var(--bg);
 }
 
@@ -224,6 +234,8 @@ textarea {
   flex: 1;
   margin-left: 82px;
   min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
   padding-bottom: 56px;
 }
 
@@ -317,7 +329,7 @@ textarea {
 .sky-hero {
   position: relative;
   width: 100%;
-  height: 520px;
+  height: clamp(380px, 56vh, 520px);
   overflow: hidden;
   background: var(--bg);
   margin-bottom: 22px;
@@ -326,7 +338,8 @@ textarea {
 
 @media (max-width: 768px) {
   .sky-hero {
-    height: 430px;
+    height: clamp(320px, 48dvh, 410px);
+    margin-bottom: 14px;
   }
 }
 
@@ -393,12 +406,14 @@ textarea {
 }
 
 .sky-hero-title {
-  margin: 0 0 12px;
-  font-size: clamp(28px, 4.2vw, 44px);
+  margin: 0 0 10px;
+  font-size: clamp(22px, 4.2vw, 44px);
   font-weight: 900;
   letter-spacing: 0.03em;
   text-transform: uppercase;
   line-height: 1.06;
+  max-width: 92vw;
+  overflow-wrap: break-word;
   color: #ffffff;
   text-shadow: 0 4px 20px rgba(0, 0, 0, 0.8);
 }
@@ -541,37 +556,71 @@ textarea {
 }
 
 @media (max-width: 768px) {
+  .details-hero {
+    min-height: clamp(360px, 52dvh, 460px) !important;
+  }
   .details-hero-top {
-    padding: 16px 16px 0 !important;
+    padding: 14px 16px 0 !important;
   }
   .details-hero-content {
-    padding: 18px 16px 26px !important;
+    padding: 14px 16px 22px !important;
+  }
+  .details-hero-logo {
+    max-height: 76px !important;
+    margin-bottom: 10px !important;
+  }
+  .details-hero-desc {
+    display: -webkit-box !important;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    font-size: 13.5px !important;
   }
   .media-card {
-    flex: 0 0 124px;
-    width: 124px;
+    flex: 0 0 122px;
+    width: 122px;
   }
   .media-grid {
-    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)) !important;
+    grid-template-columns: repeat(auto-fill, minmax(106px, 1fr)) !important;
     gap: 12px !important;
   }
   .cw-card {
-    flex: 0 0 250px !important;
-    height: 102px !important;
+    flex: 0 0 min(258px, 80vw) !important;
+    height: 98px !important;
   }
   .source-card {
-    flex: 0 0 244px !important;
-    min-height: 92px !important;
+    flex: 0 0 min(244px, 76vw) !important;
+    min-height: 88px !important;
     height: auto !important;
   }
   .sky-hero-top {
-    padding: 14px 16px !important;
+    padding: 12px 14px !important;
+  }
+  .sky-hero-center {
+    padding: 0 18px !important;
+    bottom: 18px !important;
+  }
+  .sky-hero-logo {
+    max-height: 76px !important;
+    margin-bottom: 8px !important;
   }
   .sky-hero-arrow {
     display: none !important;
   }
+  .modal-backdrop {
+    padding: 12px !important;
+  }
+  .modal-card {
+    padding: 16px !important;
+    border-radius: 16px !important;
+    max-height: 88dvh !important;
+  }
+  .panel {
+    padding: 14px;
+    border-radius: 14px;
+  }
   .player-hud {
-    padding: 12px 14px !important;
+    padding: 10px 12px !important;
   }
 }
 
@@ -910,6 +959,9 @@ textarea {
 .player-root {
   position: fixed;
   inset: 0;
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
   background: #000000;
   z-index: 100;
   display: flex;
@@ -931,7 +983,7 @@ textarea {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 20px 28px;
+  padding: max(16px, env(safe-area-inset-top)) max(22px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) max(22px, env(safe-area-inset-left));
   background: linear-gradient(180deg, rgba(0, 0, 0, 0.78) 0%, transparent 25%, transparent 72%, rgba(0, 0, 0, 0.88) 100%);
   transition: opacity 0.25s ease;
 }
@@ -946,6 +998,8 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
+  width: 100%;
 }
 
 .player-top-actions {
@@ -953,6 +1007,8 @@ textarea {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .player-center-controls {
@@ -1008,18 +1064,30 @@ textarea {
 
 @media (max-width: 768px), (max-height: 500px) {
   .player-hud {
-    padding: 10px 14px !important;
+    padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)) !important;
+  }
+  .player-top-bar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .player-bottom-row {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .player-controls-right {
+    width: 100%;
+    justify-content: flex-start;
   }
   .player-center-controls {
-    gap: 24px;
+    gap: 22px;
   }
   .player-seek-btn {
-    width: 42px;
-    height: 42px;
+    width: 40px;
+    height: 40px;
   }
   .player-play-btn {
-    width: 56px;
-    height: 56px;
+    width: 54px;
+    height: 54px;
   }
   .player-vol-slider-wrap {
     display: none;
@@ -1028,12 +1096,13 @@ textarea {
     display: none;
   }
   .player-ctrl-pill {
-    padding: 6px 9px;
+    padding: 5px 9px;
     font-size: 11.5px;
   }
   .player-top-actions .pill-btn {
-    padding: 6px 10px;
-    font-size: 12px;
+    padding: 5px 9px;
+    font-size: 11.5px;
+    flex-shrink: 0;
   }
 }
 

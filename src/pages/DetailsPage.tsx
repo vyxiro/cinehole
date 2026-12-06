@@ -480,7 +480,7 @@ export function DetailsPage() {
   return (
     <div style={{ position: 'relative', minHeight: '100vh' }}>
       {/* SkyStream Full-Bleed Atmospheric Hero (matching tv/details_2.png) */}
-      <div style={{ position: 'relative', minHeight: 540, overflow: 'hidden' }}>
+      <div className="details-hero" style={{ position: 'relative', minHeight: 490, overflow: 'hidden' }}>
         {bg && (
           <img
             src={bg}
@@ -548,14 +548,15 @@ export function DetailsPage() {
         >
           {item.logoUrl && !logoFailed ? (
             <img
+              className="details-hero-logo"
               src={item.logoUrl}
               alt={item.title}
               style={{
-                maxHeight: 132,
+                maxHeight: 120,
                 maxWidth: 'min(420px, 78vw)',
                 objectFit: 'contain',
                 display: 'block',
-                marginBottom: 18,
+                marginBottom: 16,
                 filter: 'drop-shadow(0 6px 16px rgba(0,0,0,0.7))',
               }}
               onLoad={(e) => {
@@ -606,7 +607,10 @@ export function DetailsPage() {
           </div>
 
           {item.description && (
-            <p style={{ margin: '0 0 14px', fontSize: 14.5, lineHeight: 1.6, color: 'rgba(255,255,255,0.88)', maxWidth: 640 }}>
+            <p
+              className="details-hero-desc"
+              style={{ margin: '0 0 14px', fontSize: 14.5, lineHeight: 1.55, color: 'rgba(255,255,255,0.88)', maxWidth: 640 }}
+            >
               {item.description}
             </p>
           )}
@@ -874,7 +878,7 @@ export function DetailsPage() {
               )}
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 14 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(260px, 100%), 1fr))', gap: 14 }}>
               {seasonEpisodes.map((ep) => {
                 const isSel = selectedEpisode?.url === ep.url;
                 return (
@@ -1020,7 +1024,7 @@ export function DetailsPage() {
                     type="button"
                     onClick={() => setTrailerUrl(youtubeEmbedUrl(tr.url))}
                     style={{
-                      flex: '0 0 260px',
+                      flex: '0 0 min(260px, 74vw)',
                       padding: 0,
                       borderRadius: 14,
                       overflow: 'hidden',

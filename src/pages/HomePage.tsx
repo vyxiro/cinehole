@@ -236,8 +236,8 @@ export function HomePage() {
             items={heroItems}
             onOpenDetails={openDetails}
             topLeft={
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <span style={{ fontSize: 22, fontWeight: 800, color: '#fff', textShadow: '0 2px 10px rgba(0,0,0,0.6)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 20, fontWeight: 800, color: '#fff', textShadow: '0 2px 10px rgba(0,0,0,0.6)', whiteSpace: 'nowrap' }}>
                   CineHole
                 </span>
                 {activeExt && (
@@ -249,13 +249,14 @@ export function HomePage() {
                     }}
                     className="pill-btn ghost"
                     style={{
-                      padding: '5px 12px',
-                      fontSize: 12.5,
+                      padding: '5px 10px',
+                      fontSize: 12,
                       borderColor: 'rgba(255,255,255,0.22)',
                       background: 'rgba(0,0,0,0.45)',
+                      maxWidth: 'min(190px, 46vw)',
                     }}
                   >
-                    <span>{activeExt.name}</span>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{activeExt.name}</span>
                     {switchingExt ? <Loader2 size={13} className="spin" /> : <ChevronDown size={14} />}
                   </button>
                 )}

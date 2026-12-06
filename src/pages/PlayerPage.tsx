@@ -1324,7 +1324,7 @@ export function PlayerPage() {
             </div>
           </div>
 
-          <div className="player-top-actions">
+          <div className="player-top-actions no-scrollbar">
             <button
               type="button"
               className="pill-btn ghost"
