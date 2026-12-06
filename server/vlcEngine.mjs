@@ -2,8 +2,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { fetch as undiciFetch } from 'undici';
 import { DATA_DIR } from './storage.mjs';
-import { isAllowedPublicUrl, unpackProxyTarget } from './proxy.mjs';
+import { encodeBase64UrlJson, isAllowedPublicUrl, proxyHttpAgent, unpackProxyTarget } from './proxy.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -119,6 +120,100 @@ function formatAudioTrackTitle(track, idx) {
   return suffix ? `${base} (${suffix})` : base;
 }
 
+function buildLocalTsProxyUrl(absUrl, customHeaders = {}) {
+  const port = Number(process.env.PORT || 4747);
+  const sp = new URLSearchParams({ url: absUrl });
+  if (customHeaders && Object.keys(customHeaders).length > 0) {
+    sp.set('h', encodeBase64UrlJson(customHeaders));
+  }
+  return `http://127.0.0.1:${port}/api/proxy.ts?${sp.toString()}`;
+}
+
+async function prepareHlsPlaylistForFfmpeg(absUrl, customHeaders = {}) {
+  if (!/(\.m3u8|hls_mps|\/proxy-hls)(\?|$|&)/i.test(absUrl)) return null;
+  try {
+    const hdrs = {
+      'User-Agent': customHeaders['User-Agent'] || customHeaders['user-agent'] || DEFAULT_UA,
+      ...customHeaders,
+    };
+    const fetchText = async (u) => {
+      const r = await undiciFetch(u, {
+        dispatcher: proxyHttpAgent,
+        headers: hdrs,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!r.ok) return null;
+      return { text: await r.text(), finalUrl: r.url || u };
+    };
+
+    let res = await fetchText(absUrl);
+    if (!res || !res.text.includes('#EXTM3U')) return null;
+
+    if (res.text.includes('#EXT-X-STREAM-INF')) {
+      const lines = res.text.split(/\r?\n/);
+      let bestBw = -1;
+      let bestUri = '';
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (line.startsWith('#EXT-X-STREAM-INF')) {
+          const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
+          const bw = bwMatch ? Number(bwMatch[1]) : 0;
+          const nextUri = (lines[i + 1] || '').trim();
+          if (nextUri && !nextUri.startsWith('#') && bw >= bestBw) {
+            bestBw = bw;
+            bestUri = nextUri;
+          }
+        }
+      }
+      if (bestUri) {
+        const variantAbs = new URL(bestUri, res.finalUrl).toString();
+        const sub = await fetchText(variantAbs);
+        if (sub && sub.text.includes('#EXTM3U')) res = sub;
+      }
+    }
+
+    let firstSegProxyUrl = '';
+    let durationSec = 0;
+    const rewrittenLines = res.text.split(/\r?\n/).map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith('#EXTINF:')) {
+        const d = parseFloat(trimmed.slice(8));
+        if (Number.isFinite(d)) durationSec += d;
+        return line;
+      }
+      if (trimmed.startsWith('#')) {
+        return line.replace(/URI="([^"]+)"/g, (_, uri) => {
+          try {
+            const abs = new URL(uri, res.finalUrl).toString();
+            return `URI="${buildLocalTsProxyUrl(abs, customHeaders)}"`;
+          } catch {
+            return _;
+          }
+        });
+      }
+      try {
+        const segAbs = new URL(trimmed, res.finalUrl).toString();
+        const proxied = buildLocalTsProxyUrl(segAbs, customHeaders);
+        if (!firstSegProxyUrl) firstSegProxyUrl = proxied;
+        return proxied;
+      } catch {
+        return line;
+      }
+    });
+
+    if (!firstSegProxyUrl) return null;
+    return {
+      firstSegProxyUrl,
+      rewrittenM3u8Text: rewrittenLines.join('\n'),
+      durationSec: Math.round(durationSec),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) {
   const unpacked = unpackProxyTarget(maybeProxiedUrl);
   const absUrl = unpacked.url || maybeProxiedUrl;
@@ -141,6 +236,9 @@ export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) 
     return { available: false, needsRemux: /\.(mkv|avi|flv|wmv|ts)(\?|$)/i.test(absUrl) };
   }
 
+  // For HLS playlists (including hls_mps with .jpg MPEG-TS segments), probe the first TS segment directly
+  const hlsPrep = await prepareHlsPlaylistForFfmpeg(absUrl, hdrs);
+  const probeTarget = hlsPrep?.firstSegProxyUrl || absUrl;
   const args = [
     '-v',
     'quiet',
@@ -152,28 +250,30 @@ export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) 
     '2000000',
     '-show_format',
     '-show_streams',
-    '-headers',
-    buildFfmpegHeadersArg(hdrs),
+    ...(hlsPrep ? [] : ['-headers', buildFfmpegHeadersArg(hdrs)]),
     '-rw_timeout',
     '6000000',
-    absUrl,
+    probeTarget,
   ];
 
   try {
-    const { stdout } = await execFileAsync(ffprobe, args, { timeout: 7000, maxBuffer: 2 * 1024 * 1024 });
+    const { stdout } = await execFileAsync(ffprobe, args, { timeout: 7500, maxBuffer: 2 * 1024 * 1024 });
     const parsed = JSON.parse(stdout || '{}');
     const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
     const video = streams.find((s) => s.codec_type === 'video');
     const audioTracks = streams.filter((s) => s.codec_type === 'audio');
     const audio = audioTracks[0];
     const fmt = String(parsed.format?.format_name || '').toLowerCase();
-    const durationSec = parsed.format?.duration ? Number(parsed.format.duration) : 0;
+    const durationSec =
+      hlsPrep?.durationSec > 0
+        ? hlsPrep.durationSec
+        : parsed.format?.duration
+          ? Number(parsed.format.duration)
+          : 0;
 
     const vCodec = String(video?.codec_name || '').toLowerCase();
     const aCodec = String(audio?.codec_name || '').toLowerCase();
-    const isHls = fmt.includes('hls') || fmt.includes('applehttp');
-    const isMatroskaOrNonNative =
-      fmt.includes('matroska') || fmt.includes('avi') || fmt.includes('mpegts') || fmt.includes('flv');
+    const isHls = Boolean(hlsPrep) || fmt.includes('hls') || fmt.includes('applehttp');
     const unsupportedAudio =
       Boolean(aCodec) && !['aac', 'mp3', 'opus', 'vorbis', 'flac'].includes(aCodec);
     const copyableVideo = ['h264', 'avc', 'hevc', 'h265'].includes(vCodec);
@@ -190,13 +290,14 @@ export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) 
     const formattedTracks = audioTracks.map((a, idx) => ({
       index: idx,
       codec: a.codec_name || 'audio',
+      channels: Number(a.channels || 0),
       lang: a.tags?.language || a.tags?.LANGUAGE || 'und',
       title: formatAudioTrackTitle(a, idx),
     }));
 
     const info = {
       available: true,
-      formatName: fmt,
+      formatName: isHls ? 'hls' : fmt,
       durationSec: Number.isFinite(durationSec) ? Math.floor(durationSec) : 0,
       videoCodec: vCodec || 'unknown',
       audioCodec: aCodec || 'unknown',
@@ -287,11 +388,14 @@ export async function startVlcRemuxSession({
   }
 
   const customHeaders = headersJson || unpacked.headers || {};
-  const probe = await inspectMediaStream(absUrl, customHeaders).catch(() => ({
-    copyableVideo: true,
-    durationSec: 0,
-    videoCodec: 'h264',
-  }));
+  const [probe, hlsPrep] = await Promise.all([
+    inspectMediaStream(absUrl, customHeaders).catch(() => ({
+      copyableVideo: true,
+      durationSec: 0,
+      videoCodec: 'h264',
+    })),
+    prepareHlsPlaylistForFfmpeg(absUrl, customHeaders),
+  ]);
 
   // Enforce session cap cleanly
   while (activeSessions.size >= MAX_ACTIVE_SESSIONS) {
@@ -304,49 +408,53 @@ export async function startVlcRemuxSession({
   const dir = path.join(VLC_CACHE_DIR, id);
   await fs.mkdir(dir, { recursive: true });
 
+  let inputTarget = absUrl;
+  let isLocalHlsFile = false;
+  if (hlsPrep?.rewrittenM3u8Text) {
+    const localInputPath = path.join(dir, 'input_source.m3u8');
+    await fs.writeFile(localInputPath, hlsPrep.rewrittenM3u8Text, 'utf8');
+    inputTarget = localInputPath;
+    isLocalHlsFile = true;
+  }
+
   const playlistPath = path.join(dir, 'index.m3u8');
   const segPattern = path.join(dir, 'seg_%05d.ts');
 
+  const safeIdx = Math.max(0, Number(audioIndex) || 0);
+  const targetTrack = probe.audioTracks?.[safeIdx];
   const canCopy = !forceTranscode && probe.videoCodec !== 'hevc' && probe.videoCodec !== 'h265' && probe.copyableVideo !== false;
+  const canCopyAudio = !forceTranscode && targetTrack?.codec === 'aac' && (!targetTrack.channels || targetTrack.channels <= 2);
+
   const vCodecArgs = canCopy
     ? ['-c:v', 'copy']
     : ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-crf', '22', '-pix_fmt', 'yuv420p'];
+  const aCodecArgs = canCopyAudio ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-ac', '2', '-b:a', '192k'];
 
   const seekSec = Math.max(0, Math.floor(Number(startSec) || 0));
   const args = [
     '-hide_banner',
     '-loglevel',
     'error',
-    '-headers',
-    buildFfmpegHeadersArg(customHeaders),
+    ...(isLocalHlsFile
+      ? ['-protocol_whitelist', 'file,http,https,tcp,tls,crypto']
+      : ['-headers', buildFfmpegHeadersArg(customHeaders), '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3']),
     '-rw_timeout',
     '8000000',
-    '-reconnect',
-    '1',
-    '-reconnect_streamed',
-    '1',
-    '-reconnect_delay_max',
-    '3',
     '-fflags',
     '+genpts+discardcorrupt+nobuffer',
     '-analyzeduration',
-    '1200000',
+    '1500000',
     '-probesize',
-    '1000000',
+    '1500000',
     ...(seekSec > 0 ? ['-ss', String(seekSec)] : []),
     '-i',
-    absUrl,
+    inputTarget,
     '-map',
     '0:v:0?',
     '-map',
-    `0:a:${Math.max(0, Number(audioIndex) || 0)}?`,
+    `0:a:${safeIdx}?`,
     ...vCodecArgs,
-    '-c:a',
-    'aac',
-    '-ac',
-    '2',
-    '-b:a',
-    '192k',
+    ...aCodecArgs,
     '-sn',
     '-f',
     'hls',

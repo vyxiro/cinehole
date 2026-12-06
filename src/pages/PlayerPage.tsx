@@ -722,6 +722,38 @@ export function PlayerPage() {
       if (looksLikeHls) {
         remuxOffsetRef.current = 0;
         startPlayWithHls(rawOrProxy, desiredResume, false);
+        // Inspect muxed TS segments in background (essential for hls_mps multi-audio playlists without #EXT-X-MEDIA tags!)
+        void vlcApi
+          .inspect(rawOrProxy, activeStream.headers)
+          .then((probe) => {
+            if (cancelled) return;
+            if (probe.durationSec && !duration) setDuration(probe.durationSec);
+            if (probe.audioTracks?.length) {
+              setAudioTracks(probe.audioTracks);
+              const prefLang = selectedPreferredLangRef.current;
+              if (!manualAudioOverrideRef.current && prefLang && probe.audioTracks.length > 1) {
+                const matchedTrack = findMatchingAudioTrack(probe.audioTracks, prefLang);
+                if (matchedTrack && matchedTrack.index !== activeAudioIndex) {
+                  setActiveAudioIndex(matchedTrack.index);
+                  setRemuxTrigger({
+                    startSec: Math.floor(videoRef.current?.currentTime || desiredResume || 0),
+                    forceTranscode: false,
+                    nonce: Date.now(),
+                  });
+                  showOsd(`Audio: ${matchedTrack.title}`);
+                  return;
+                }
+              }
+            }
+            if (probe.videoCodec || probe.audioCodec) {
+              setCodecSummary((prev) => ({
+                video: prev.video || probe.videoCodec,
+                audio: prev.audio || probe.audioCodec,
+                res: prev.res || (probe.height ? `${probe.height}p` : undefined),
+              }));
+            }
+          })
+          .catch(() => {});
         return;
       }
 
@@ -1791,16 +1823,24 @@ export function PlayerPage() {
                   </div>
                 )}
 
-                {allStreams.some((s) => s.url !== activeStream.url && s.languages && s.languages.length > 0) && (
+                {audioTracks.length <= 1 && allStreams.some((s) => s.url !== activeStream.url && s.languages && s.languages.length > 0) && (
                   <>
                     <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginTop: 2 }}>
                       Alternate Language Servers
                     </div>
                     <div className="thin-scrollbar" style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 190, overflowY: 'auto' }}>
-                      {allStreams
-                        .filter((s) => s.url !== activeStream.url && s.languages && s.languages.length > 0)
-                        .slice(0, 12)
-                        .map((s, idx) => (
+                      {(() => {
+                        const seen = new Set<string>();
+                        return allStreams
+                          .filter((s) => s.url !== activeStream.url && s.languages && s.languages.length > 0)
+                          .filter((s) => {
+                            const key = `${s.provider || s.source}__${s.quality || ''}__${[...(s.languages || [])].sort().join(',')}`;
+                            if (seen.has(key)) return false;
+                            seen.add(key);
+                            return true;
+                          })
+                          .slice(0, 10);
+                      })().map((s, idx) => (
                           <button
                             key={`lang_mirror_${idx}`}
                             type="button"

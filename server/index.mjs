@@ -238,6 +238,7 @@ app.put('/api/state', async (req, res) => {
 // ── CORS / HLS Media & Subtitle Proxy ───────────────────────────────────────
 
 app.get('/api/proxy', handleMediaProxy);
+app.get('/api/proxy.ts', handleMediaProxy);
 app.get('/api/poster', handlePosterProxy);
 app.get('/api/subtitle/vtt', handleSubtitleVtt);
 app.get('/api/inline-m3u8/:id', (req, res) => {
