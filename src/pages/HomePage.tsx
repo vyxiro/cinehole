@@ -99,8 +99,15 @@ export function HomePage() {
     const buildMerged = (extCached: { sections: FeedSection[]; trending: MediaItem[] } | undefined, base: { sections: FeedSection[]; hero: MediaItem[] }) => {
       const merged = [...(extCached?.sections || []), ...base.sections];
       const extTrend = extCached?.trending || [];
+      const fallbackHero = merged.flatMap((s) => s.items).slice(0, 8);
       const isCustomExt = activeExt && !activeExt.builtIn && extTrend.length > 0;
-      const nextHero = isCustomExt ? extTrend : base.hero.length > 0 ? base.hero : extTrend;
+      const nextHero = isCustomExt
+        ? extTrend
+        : base.hero.length > 0
+          ? base.hero
+          : extTrend.length > 0
+            ? extTrend
+            : fallbackHero;
       cachedHomeKey = extKey;
       cachedHero = nextHero;
       cachedSections = merged;
@@ -159,9 +166,14 @@ export function HomePage() {
               }
               const baseObj = {
                 sections: baseSections,
-                hero: popMovies.status === 'fulfilled' ? popMovies.value.slice(0, 8) : [],
+                hero:
+                  popMovies.status === 'fulfilled' && popMovies.value.length > 0
+                    ? popMovies.value.slice(0, 8)
+                    : baseSections.flatMap((s) => s.items).slice(0, 8),
               };
-              baseFeedCache = baseObj;
+              if (baseSections.length > 0) {
+                baseFeedCache = baseObj;
+              }
               return baseObj;
             })();
 
@@ -194,7 +206,9 @@ export function HomePage() {
           : Promise.resolve(cachedExt || { sections: [], trending: [] });
 
       const [resolvedBase, resolvedExt] = await Promise.all([basePromise, extPromise]);
-      refreshedKeysInSession.add(extKey);
+      if (resolvedBase.sections.length > 0 || resolvedExt.sections.length > 0) {
+        refreshedKeysInSession.add(extKey);
+      }
       buildMerged(resolvedExt, resolvedBase);
     } catch (err) {
       setError((err as Error).message);
@@ -215,11 +229,62 @@ export function HomePage() {
 
   const history = state?.history || [];
 
+  const homeTopLeft = (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+      <span style={{ fontSize: 20, fontWeight: 800, color: '#fff', textShadow: '0 2px 10px rgba(0,0,0,0.6)', whiteSpace: 'nowrap' }}>
+        CineHole
+      </span>
+      <button
+        type="button"
+        onClick={() => {
+          setCatalogQuery('');
+          setCatalogModalOpen(true);
+        }}
+        className="pill-btn ghost"
+        style={{
+          padding: '5px 11px',
+          fontSize: 12,
+          borderColor: 'rgba(255,255,255,0.28)',
+          background: 'rgba(0,0,0,0.52)',
+          maxWidth: 'min(220px, 52vw)',
+        }}
+        title="Select Home Extension / Catalog"
+      >
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {activeExt?.name || 'Extensions'}
+        </span>
+        {switchingExt ? <Loader2 size={13} className="spin" /> : <ChevronDown size={14} />}
+      </button>
+    </div>
+  );
+
+  const homeTopRight = (
+    <>
+      <button
+        type="button"
+        className="glass-circle"
+        onClick={() => void loadFeed(true)}
+        title="Refresh Feed"
+      >
+        <RefreshCw size={16} className={loading ? 'spin' : ''} />
+      </button>
+      <button
+        type="button"
+        className="glass-circle"
+        onClick={() => navigate('/search')}
+        title="Search"
+      >
+        <SearchIcon size={17} />
+      </button>
+    </>
+  );
+
   return (
     <div>
       {loading && sections.length === 0 ? (
         <div>
-          <div className="sky-hero skeleton" />
+          <HeroCarousel items={[]} onOpenDetails={openDetails} topLeft={homeTopLeft} topRight={homeTopRight} />
+          <div className="sky-hero skeleton" style={{ height: 260 }} />
           <div className="content-pad" style={{ display: 'flex', gap: 14, overflow: 'hidden' }}>
             {Array.from({ length: 7 }).map((_, i) => (
               <div
@@ -235,53 +300,8 @@ export function HomePage() {
           <HeroCarousel
             items={heroItems}
             onOpenDetails={openDetails}
-            topLeft={
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 20, fontWeight: 800, color: '#fff', textShadow: '0 2px 10px rgba(0,0,0,0.6)', whiteSpace: 'nowrap' }}>
-                  CineHole
-                </span>
-                {activeExt && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCatalogQuery('');
-                      setCatalogModalOpen(true);
-                    }}
-                    className="pill-btn ghost"
-                    style={{
-                      padding: '5px 10px',
-                      fontSize: 12,
-                      borderColor: 'rgba(255,255,255,0.22)',
-                      background: 'rgba(0,0,0,0.45)',
-                      maxWidth: 'min(190px, 46vw)',
-                    }}
-                  >
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{activeExt.name}</span>
-                    {switchingExt ? <Loader2 size={13} className="spin" /> : <ChevronDown size={14} />}
-                  </button>
-                )}
-              </div>
-            }
-            topRight={
-              <>
-                <button
-                  type="button"
-                  className="glass-circle"
-                  onClick={() => void loadFeed(true)}
-                  title="Refresh Feed"
-                >
-                  <RefreshCw size={16} className={loading ? 'spin' : ''} />
-                </button>
-                <button
-                  type="button"
-                  className="glass-circle"
-                  onClick={() => navigate('/search')}
-                  title="Search"
-                >
-                  <SearchIcon size={17} />
-                </button>
-              </>
-            }
+            topLeft={homeTopLeft}
+            topRight={homeTopRight}
           />
 
           <div className="content-pad">

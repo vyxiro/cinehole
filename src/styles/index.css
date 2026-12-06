@@ -478,8 +478,6 @@ textarea {
 /* Section Headers with SkyStream underline bar */
 .shelf {
   margin-bottom: 30px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 310px;
 }
 
 .shelf-header {

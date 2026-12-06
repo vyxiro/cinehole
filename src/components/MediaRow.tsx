@@ -56,6 +56,13 @@ export function MediaCard({
             className="media-poster"
             loading="lazy"
             decoding="async"
+            onLoad={(e) => {
+              if (e.currentTarget.naturalWidth <= 2 && !fallbackSrc && !effectiveSrc.startsWith('/api/poster')) {
+                setFallbackSrc(
+                  `/api/poster?url=${encodeURIComponent(effectiveSrc)}&imdb=${encodeURIComponent(item.imdbId || '')}&title=${encodeURIComponent(item.title)}&year=${encodeURIComponent(String(item.year || ''))}`,
+                );
+              }
+            }}
             onError={() => {
               if (!fallbackSrc && !effectiveSrc.startsWith('/api/poster')) {
                 setFallbackSrc(

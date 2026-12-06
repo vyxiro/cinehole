@@ -43,8 +43,24 @@ export function HeroCarousel({ items, onOpenDetails, topLeft, topRight }: HeroCa
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active?.id]);
 
-  if (!active) return null;
-  const bgImage = active.bannerUrl || active.posterUrl;
+  if (!active) {
+    if (!topLeft && !topRight) return null;
+    return (
+      <header
+        className="sky-hero-top"
+        style={{
+          position: 'relative',
+          background: 'linear-gradient(180deg, rgba(10, 12, 18, 0.88) 0%, rgba(10, 12, 18, 0.42) 100%)',
+          marginBottom: 8,
+        }}
+      >
+        <div>{topLeft}</div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>{topRight}</div>
+      </header>
+    );
+  }
+  const posterProxy = `/api/poster?url=${encodeURIComponent(active.bannerUrl || active.posterUrl || '')}&imdb=${encodeURIComponent(active.imdbId || '')}&title=${encodeURIComponent(active.title)}&year=${encodeURIComponent(String(active.year || ''))}`;
+  const bgImage = active.bannerUrl || active.posterUrl || posterProxy;
   const showLogo = Boolean(active.logoUrl && !logoFailed[active.id]);
 
   return (
@@ -56,8 +72,17 @@ export function HeroCarousel({ items, onOpenDetails, topLeft, topRight }: HeroCa
           alt={active.title}
           className="sky-hero-img"
           onLoad={(e) => {
-            if (e.currentTarget.naturalWidth <= 2 && active.posterUrl && e.currentTarget.src !== active.posterUrl) {
-              e.currentTarget.src = active.posterUrl;
+            if (e.currentTarget.naturalWidth <= 2 && e.currentTarget.src !== posterProxy) {
+              e.currentTarget.src = active.posterUrl || posterProxy;
+            }
+          }}
+          onError={(e) => {
+            if (!e.currentTarget.dataset.fb) {
+              e.currentTarget.dataset.fb = '1';
+              e.currentTarget.src = active.posterUrl && e.currentTarget.src !== active.posterUrl ? active.posterUrl : posterProxy;
+            } else if (e.currentTarget.dataset.fb === '1' && !e.currentTarget.src.includes('/api/poster')) {
+              e.currentTarget.dataset.fb = '2';
+              e.currentTarget.src = posterProxy;
             }
           }}
         />
