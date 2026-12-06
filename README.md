@@ -5,6 +5,12 @@
 
 Full-stack web media streaming client & extension engine with pre-loaded SkyStream, Nuvio, and Stremio libraries, a local WebAssembly search/packet worker, fast mirror racing, accurate IMDb + year search, Dual-Audio/multi-language switching, private cookie-isolated watch history, and adaptive HLS / FFmpeg compatibility playback.
 
+## Disclaimer
+
+> **CineHole does NOT host, upload, store, distribute, or publish any copyrighted or pirated media content.**
+>
+> CineHole is strictly a client interface and stream-service aggregator that mixes publicly indexed third-party metadata APIs, community add-ons, and external streaming providers on the user's request. All video streams, metadata, and artwork originate from independent third-party hosts outside CineHole's control. Any copyright or DMCA takedown requests should be directed to the respective third-party hosting providers.
+
 ## Quick Start (Local)
 
 ```bash

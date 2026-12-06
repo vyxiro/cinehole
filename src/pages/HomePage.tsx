@@ -6,6 +6,7 @@ import { useApp } from '../context/AppContext';
 import type { MediaItem } from '../types';
 import { HeroCarousel } from '../components/HeroCarousel';
 import { ContinueWatchingCard, MediaCard, MediaRow } from '../components/MediaRow';
+import { DisclaimerModal } from '../components/DisclaimerModal';
 
 let cachedHomeKey = '';
 let cachedHero: MediaItem[] = [];
@@ -20,6 +21,7 @@ export function HomePage() {
   const [error, setError] = useState<string | null>(null);
   const [catalogModalOpen, setCatalogModalOpen] = useState(false);
   const [catalogQuery, setCatalogQuery] = useState('');
+  const [disclaimerOpen, setDisclaimerOpen] = useState(false);
   const [viewAll, setViewAll] = useState<{ title: string; items: MediaItem[] } | null>(null);
 
   const activeExt =
@@ -249,9 +251,45 @@ export function HomePage() {
                 onViewAll={() => setViewAll({ title: sec.title, items: sec.items })}
               />
             ))}
+
+            <footer
+              style={{
+                marginTop: 28,
+                paddingTop: 18,
+                borderTop: '1px solid var(--border)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 10,
+                fontSize: 12,
+                color: 'var(--text-muted)',
+              }}
+            >
+              <span>
+                CineHole does not host, store, or publish any media files — it only aggregates external third-party stream services.
+              </span>
+              <button
+                type="button"
+                onClick={() => setDisclaimerOpen(true)}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--primary)',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
+              >
+                Read Disclaimer
+              </button>
+            </footer>
           </div>
         </>
       )}
+
+      <DisclaimerModal open={disclaimerOpen} onClose={() => setDisclaimerOpen(false)} />
 
       {catalogModalOpen && state && (
         <div className="modal-backdrop" onClick={() => setCatalogModalOpen(false)}>

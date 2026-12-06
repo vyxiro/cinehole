@@ -1,6 +1,8 @@
-import { Home, Search, LayoutGrid, Library, Sun, Moon } from 'lucide-react';
+import { useState } from 'react';
+import { Home, Info, Search, LayoutGrid, Library, Sun, Moon } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
+import { DisclaimerModal } from './DisclaimerModal';
 
 const DESTINATIONS = [
   { path: '/home', label: 'Home', icon: Home },
@@ -13,6 +15,7 @@ export function Sidebar() {
   const location = useLocation();
   const navigate = useNavigate();
   const { state, updateSettings } = useApp();
+  const [disclaimerOpen, setDisclaimerOpen] = useState(false);
   const isDark = (state?.settings.theme || 'dark') === 'dark';
 
   const isActive = (path: string) => {
@@ -57,16 +60,29 @@ export function Sidebar() {
           })}
         </nav>
 
-        <button
-          type="button"
-          className="icon-circle"
-          onClick={() => void updateSettings({ theme: isDark ? 'light' : 'dark' })}
-          title={isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-          aria-label="Toggle color theme"
-        >
-          {isDark ? <Sun size={16} /> : <Moon size={16} />}
-        </button>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, alignItems: 'center' }}>
+          <button
+            type="button"
+            className="icon-circle"
+            onClick={() => void updateSettings({ theme: isDark ? 'light' : 'dark' })}
+            title={isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            aria-label="Toggle color theme"
+          >
+            {isDark ? <Sun size={16} /> : <Moon size={16} />}
+          </button>
+          <button
+            type="button"
+            className="icon-circle"
+            onClick={() => setDisclaimerOpen(true)}
+            title="Disclaimer"
+            aria-label="Disclaimer"
+          >
+            <Info size={16} />
+          </button>
+        </div>
       </aside>
+
+      <DisclaimerModal open={disclaimerOpen} onClose={() => setDisclaimerOpen(false)} />
 
       <nav className="bottom-nav" aria-label="Mobile Navigation">
         {DESTINATIONS.map(({ path, label, icon: Icon }) => {
