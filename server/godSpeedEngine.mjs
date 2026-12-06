@@ -76,64 +76,64 @@ export function detectStreamLanguages(stream) {
 
 // Priority Wave-1 empirically verified zero-lock fast scrapers & extensions
 const PRIORITY_NUVIO_IDS = [
-  'bingr',
-  'thugtv',
-  '7movies',
-  'movy',
-  'papadustream',
-  'einthusan',
   'castle',
-  'movienerds',
-  'cinebros',
-  'ds-fusion-movies',
-  'catflix',
-  'uhdmovies',
-  'vidlink',
-  '4khdhub',
-  'vidrock',
-  'vidfast',
+  'netmirror',
+  'movy',
+  'thugtv',
+  'bingr',
+  '7movies',
   'vixsrc',
+  'vidfast',
   'videasy',
   'vidsrc',
+  'cinebros',
+  'ds-fusion-movies',
+  'movienerds',
+  'hdhub4u',
+  'moviesdrive',
+  'uhdmovies',
+  '4khdhub',
+  'catflix',
+  'vidlink',
+  'vidrock',
   'yflix',
   'mapple',
   'xpass',
-  'moviesdrive',
-  'hdhub4u',
+  'einthusan',
+  'papadustream',
   'hianime',
   'animepahe',
   'anizone',
-  'netmirror',
   'moviesmod',
   'dahmermovies',
   'moviebox',
 ];
 
 const PRIORITY_SKY_PACKAGES = [
-  'com.igris.repo.mplayer',
-  'com.kaleo.castletv',
-  'com.rivestream.plugin',
   'com.netmirror.skystream',
-  'com.igris.repo.anilight',
-  'com.cinehd.skystream',
-  'dev.akash.stars.hdhub4u',
+  'com.kaleo.castletv',
   'com.igris.repo.castletv',
-  'dev.akash.stars.4khd',
-  'dev.akash.stars.moviesdrive',
-  'dev.cinehole.archive',
-  'dev.cinehole.showcase',
-  'com.vidbox.plugin',
   'com.cinezo.skystream',
   'com.hicine.skystream',
-  'com.zxcstream.skystream',
   'com.bingr.skystream',
+  'com.cinehd.skystream',
+  'com.rivestream.plugin',
+  'dev.akash.stars.hdhub4u',
+  'dev.akash.stars.moviesdrive',
+  'dev.akash.stars.4khd',
+  'com.vidbox.plugin',
+  'com.zxcstream.skystream',
   'com.cinejoy.skystream',
   'com.screenscape.skystream',
   'com.zenix.skystream',
+  'com.igris.repo.anilight',
   'com.igris.repo.hianime',
   'com.igris.repo.animesky',
   'com.arranoust.anizone',
   'com.igris.repo.anisuge',
+  'com.igris.repo.mplayer',
+  'dev.cinehole.archive',
+  'dev.cinehole.showcase',
 ];
 
 const NON_GLOBAL_REPOS = new Set([
@@ -334,15 +334,28 @@ async function probeSingleStream(stream) {
     ...(stream.headers || targetInfo.headers || {}),
     Range: 'bytes=0-32767',
   };
+  const probeTimeoutMs = LOW_MEM_MODE ? 2600 : 2000;
   const t0 = Date.now();
   try {
-    const res = await undiciFetch(absUrl, {
+    let res = await undiciFetch(absUrl, {
       dispatcher: probePool,
       method: 'GET',
       headers,
       redirect: 'follow',
-      signal: AbortSignal.timeout(1600),
+      signal: AbortSignal.timeout(probeTimeoutMs),
     });
+    // Retry once without Range header if edge CDN rejects Range probes (405/416)
+    if (res.status === 405 || res.status === 416) {
+      await res.body?.cancel?.().catch(() => {});
+      const { Range: _dropRange, ...noRangeHeaders } = headers;
+      res = await undiciFetch(absUrl, {
+        dispatcher: probePool,
+        method: 'GET',
+        headers: noRangeHeaders,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(probeTimeoutMs),
+      });
+    }
     const latencyMs = Date.now() - t0;
     if (res.status >= 400) {
       await res.body?.cancel?.().catch(() => {});
@@ -540,6 +553,10 @@ async function runSingleSkyStreamLookup(plugin, media, season, episode, prefsMap
       }
       hits.sort((a, b) => scoreTitleMatch(b.title, media.title) - scoreTitleMatch(a.title, media.title));
       const bestHit = hits[0];
+      if (!bestHit || scoreTitleMatch(bestHit.title, media.title) < 40) {
+        await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: 0 });
+        return [];
+      }
       loaded = await invokeSkyPlugin(plugin, 'load', [bestHit.url], null, { timeoutMs: 3600, preferences: prefs }).catch(() => null);
       if (!loaded) {
         const direct = await invokeSkyPlugin(plugin, 'loadStreams', [bestHit.url], null, { timeoutMs: 3800, preferences: prefs }).catch(() => []);
@@ -721,7 +738,7 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
               settings: p.settings || {},
               tmdbKey,
               metaHint: { ...enriched, description: params.description },
-              timeoutMs: 4200,
+              timeoutMs: LOW_MEM_MODE ? 3600 : 4200,
             });
             const formatted = list.map((s) => ({ ...s, providerKey: `nuvio:${p.id}` }));
             await recordProviderStat(`nuvio:${p.id}`, { ok: true, latencyMs: Date.now() - t0, streamCount: formatted.length });
@@ -769,14 +786,24 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
     });
   }
 
-  // Sort ALL tasks strictly by God-Speed Priority descending!
-  tasks.sort((a, b) => b.priority - a.priority);
+  // Interleave top Nuvio, SkyStream & Stremio providers so Wave 1 hits all families simultaneously!
+  const nuvioTasks = tasks.filter((t) => t.key.startsWith('nuvio:')).sort((a, b) => b.priority - a.priority);
+  const skyTasks = tasks.filter((t) => t.key.startsWith('sky:')).sort((a, b) => b.priority - a.priority);
+  const stremioTasks = tasks.filter((t) => t.key.startsWith('stremio:')).sort((a, b) => b.priority - a.priority);
+  const orderedTasks = [];
+  let ni = 0, si = 0, ai = 0;
+  while (ni < nuvioTasks.length || si < skyTasks.length || ai < stremioTasks.length) {
+    for (let k = 0; k < 2 && ni < nuvioTasks.length; k++) orderedTasks.push(nuvioTasks[ni++]);
+    if (si < skyTasks.length) orderedTasks.push(skyTasks[si++]);
+    if (ai < stremioTasks.length) orderedTasks.push(stremioTasks[ai++]);
+  }
 
-  // Execute Wave 1 then Wave 2 if needed — concurrency-bounded so 512MB cloud containers stay well below OOM!
-  const wave1 = tasks.slice(0, LOW_MEM_MODE ? 10 : 18);
-  const wave2 = tasks.slice(LOW_MEM_MODE ? 10 : 18, LOW_MEM_MODE ? 18 : 34);
+  const wave1 = orderedTasks.slice(0, LOW_MEM_MODE ? 14 : 20);
+  const wave2 = orderedTasks.slice(LOW_MEM_MODE ? 14 : 20, LOW_MEM_MODE ? 28 : 36);
+  const wave3 = orderedTasks.slice(LOW_MEM_MODE ? 28 : 36, LOW_MEM_MODE ? 42 : 48);
 
   const seenUrls = new Set();
+  const rawFallbackCandidates = [];
   let accumulated = [];
   let prewarmedTopUrl = '';
 
@@ -788,10 +815,24 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
       if (!k || seenUrls.has(k)) continue;
       seenUrls.add(k);
       unique.push(s);
+      if (rawFallbackCandidates.length < 8 && /^https?:\/\//i.test(k) && !/\.(html|php)(\?|$)/i.test(k)) {
+        const langMeta = detectStreamLanguages({ ...s, rawUrl: k });
+        rawFallbackCandidates.push({
+          ...s,
+          url: s.url?.startsWith('/api/') ? s.url : resolveMagicStreamUrl(k, s.headers || null),
+          rawUrl: k,
+          isHls: /\.m3u8(\?|$)/i.test(k),
+          languages: s.languages?.length ? s.languages : langMeta.languages,
+          isDualAudio: Boolean(s.isDualAudio || langMeta.isDualAudio),
+          verified: false,
+          latencyMs: 2800,
+          speedLabel: 'Mirror',
+        });
+      }
     }
     if (unique.length === 0) return;
 
-    const probed = await probeStreamsBatch(unique.slice(0, LOW_MEM_MODE ? 5 : 8), LOW_MEM_MODE ? 4 : 8);
+    const probed = await probeStreamsBatch(unique.slice(0, LOW_MEM_MODE ? 6 : 8), LOW_MEM_MODE ? 6 : 8);
     if (probed.length === 0) return;
 
     const fastest = probed[0];
@@ -818,15 +859,15 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
 
   const runBounded = (list, capMs) => {
     const deadline = Date.now() + capMs;
-    const workerCount = Math.min(LOW_MEM_MODE ? 3 : 8, list.length);
+    const workerCount = Math.min(LOW_MEM_MODE ? 6 : 10, list.length);
     let idx = 0;
     const workers = Array.from({ length: workerCount }, async () => {
       while (idx < list.length && Date.now() < deadline) {
         const t = list[idx++];
-        const rem = Math.max(400, deadline - Date.now());
+        const rem = Math.max(500, deadline - Date.now());
         const raw = await Promise.race([
           t.run().catch(() => []),
-          new Promise((r) => setTimeout(() => r([]), rem)),
+          new Promise((r) => setTimeout(() => r([]), Math.min(rem, 3800))),
         ]);
         await processBatch(raw);
       }
@@ -835,11 +876,23 @@ export async function runFastStreamsEngine(params, onEvent = () => {}, signal = 
   };
 
   // Launch Wave 1 cleanly
-  await runBounded(wave1, LOW_MEM_MODE ? 4800 : 5200);
+  await runBounded(wave1, LOW_MEM_MODE ? 6000 : 5400);
 
-  // Only run Wave 2 if Wave 1 didn't hit at least 5 verified fast mirrors!
+  // Run Wave 2 if Wave 1 didn't hit at least 5 verified fast mirrors
   if (accumulated.length < 5 && wave2.length > 0) {
-    await runBounded(wave2, LOW_MEM_MODE ? 3600 : 4200);
+    await runBounded(wave2, LOW_MEM_MODE ? 4600 : 4200);
+  }
+
+  // Deep Wave 3 fallback if title is rare / classic & still had 0 streams
+  if (accumulated.length === 0 && wave3.length > 0) {
+    await runBounded(wave3, 4200);
+  }
+
+  // Rescue unverified valid video/HLS candidates if probes timed out on strict CDNs
+  if (accumulated.length === 0 && rawFallbackCandidates.length > 0) {
+    accumulated = rankStreamsList(rawFallbackCandidates.slice(0, 6));
+    raceEntry.latest = accumulated;
+    broadcast({ type: 'streams', streams: accumulated });
   }
 
   if (accumulated.length > 0) {
