@@ -53,7 +53,7 @@ function setRamEntry(key, entry) {
   ramCacheBytes += entry.buf.length;
 }
 
-function getRamEntry(key) {
+export function getRamEntry(key) {
   const entry = ramCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.createdAt > CACHE_TTL_MS) {

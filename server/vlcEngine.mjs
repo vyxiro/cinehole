@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fetch as undiciFetch } from 'undici';
 import { DATA_DIR } from './storage.mjs';
-import { encodeBase64UrlJson, isAllowedPublicUrl, proxyHttpAgent, unpackProxyTarget } from './proxy.mjs';
+import { encodeBase64UrlJson, getRamEntry, isAllowedPublicUrl, proxyHttpAgent, unpackProxyTarget } from './proxy.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -130,6 +130,96 @@ function buildLocalTsProxyUrl(absUrl, customHeaders = {}) {
   return `http://127.0.0.1:${port}/api/proxy.ts?${sp.toString()}`;
 }
 
+function parseMpegTsMediaInfo(buf) {
+  if (!buf || buf.length < 376 || buf[0] !== 0x47) return null;
+  const AUDIO_CODEC_MAP = {
+    0x03: 'mp3',
+    0x04: 'mp3',
+    0x0f: 'aac',
+    0x11: 'aac',
+    0x81: 'ac3',
+    0x82: 'dts',
+    0x87: 'eac3',
+  };
+  const VIDEO_CODEC_MAP = {
+    0x02: 'mpeg2video',
+    0x1b: 'h264',
+    0x24: 'hevc',
+  };
+
+  let pmtPid = -1;
+  for (let off = 0; off + 188 <= buf.length; off += 188) {
+    if (buf[off] !== 0x47) continue;
+    const pid = ((buf[off + 1] & 0x1f) << 8) | buf[off + 2];
+    const pusi = (buf[off + 1] & 0x40) !== 0;
+    const afc = (buf[off + 3] >> 4) & 0x03;
+    let p = off + 4;
+    if (afc === 2 || afc === 0) continue;
+    if (afc === 3) {
+      if (p >= off + 188) continue;
+      p += 1 + buf[p];
+    }
+    if (pusi) {
+      if (p >= off + 188) continue;
+      p += 1 + buf[p];
+    }
+    if (pid === 0 && p + 12 <= off + 188) {
+      const secLen = ((buf[p + 1] & 0x0f) << 8) | buf[p + 2];
+      const end = Math.min(off + 188, p + 3 + secLen - 4);
+      for (let q = p + 8; q + 4 <= end; q += 4) {
+        const prog = (buf[q] << 8) | buf[q + 1];
+        const mPid = ((buf[q + 2] & 0x1f) << 8) | buf[q + 3];
+        if (prog !== 0) {
+          pmtPid = mPid;
+          break;
+        }
+      }
+    } else if (pid === pmtPid && p + 12 <= off + 188) {
+      const secLen = ((buf[p + 1] & 0x0f) << 8) | buf[p + 2];
+      const end = Math.min(off + 188, p + 3 + secLen - 4);
+      const progInfoLen = ((buf[p + 10] & 0x0f) << 8) | buf[p + 11];
+      let q = p + 12 + progInfoLen;
+      let videoCodec = '';
+      const audioTracks = [];
+      while (q + 5 <= end) {
+        const st = buf[q];
+        const esInfoLen = ((buf[q + 3] & 0x0f) << 8) | buf[q + 4];
+        let lang = 'und';
+        let d = q + 5;
+        const dEnd = Math.min(end, d + esInfoLen);
+        while (d + 2 <= dEnd) {
+          const tag = buf[d];
+          const len = buf[d + 1];
+          if (tag === 0x0a && len >= 3 && d + 5 <= dEnd) {
+            lang = buf.subarray(d + 2, d + 5).toString('ascii').replace(/\0/g, '') || 'und';
+          }
+          d += 2 + len;
+        }
+        if (VIDEO_CODEC_MAP[st] && !videoCodec) {
+          videoCodec = VIDEO_CODEC_MAP[st];
+        } else if (AUDIO_CODEC_MAP[st]) {
+          const idx = audioTracks.length;
+          const codec = AUDIO_CODEC_MAP[st];
+          const channels = codec === 'aac' || codec === 'mp3' ? 2 : 6;
+          audioTracks.push({
+            index: idx,
+            codec,
+            channels,
+            lang,
+            title: formatAudioTrackTitle({ codec_name: codec, channels, tags: { language: lang } }, idx),
+          });
+        }
+        q += 5 + esInfoLen;
+      }
+      if (audioTracks.length > 0) {
+        return { videoCodec: videoCodec || 'h264', audioTracks };
+      }
+      break;
+    }
+  }
+  return null;
+}
+
 async function prepareHlsPlaylistForFfmpeg(absUrl, customHeaders = {}) {
   if (!/(\.m3u8|hls_mps|\/proxy-hls)(\?|$|&)/i.test(absUrl)) return null;
   try {
@@ -138,11 +228,15 @@ async function prepareHlsPlaylistForFfmpeg(absUrl, customHeaders = {}) {
       ...customHeaders,
     };
     const fetchText = async (u) => {
+      const ramHit = getRamEntry(u);
+      if (ramHit?.buf?.length) {
+        return { text: ramHit.buf.toString('utf8'), finalUrl: u };
+      }
       const r = await undiciFetch(u, {
         dispatcher: proxyHttpAgent,
         headers: hdrs,
         redirect: 'follow',
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(4000),
       });
       if (!r.ok) return null;
       return { text: await r.text(), finalUrl: r.url || u };
@@ -168,13 +262,15 @@ async function prepareHlsPlaylistForFfmpeg(absUrl, customHeaders = {}) {
         }
       }
       if (bestUri) {
-        const variantAbs = new URL(bestUri, res.finalUrl).toString();
+        const unwrapped = unpackProxyTarget(bestUri);
+        const variantAbs = unwrapped.url || new URL(bestUri, res.finalUrl).toString();
         const sub = await fetchText(variantAbs);
         if (sub && sub.text.includes('#EXTM3U')) res = sub;
       }
     }
 
     let firstSegProxyUrl = '';
+    let firstSegAbsUrl = '';
     let durationSec = 0;
     const rewrittenLines = res.text.split(/\r?\n/).map((line) => {
       const trimmed = line.trim();
@@ -187,17 +283,22 @@ async function prepareHlsPlaylistForFfmpeg(absUrl, customHeaders = {}) {
       if (trimmed.startsWith('#')) {
         return line.replace(/URI="([^"]+)"/g, (_, uri) => {
           try {
-            const abs = new URL(uri, res.finalUrl).toString();
-            return `URI="${buildLocalTsProxyUrl(abs, customHeaders)}"`;
+            const unwrapped = unpackProxyTarget(uri);
+            const abs = unwrapped.url || new URL(uri, res.finalUrl).toString();
+            return `URI="${buildLocalTsProxyUrl(abs, unwrapped.headers || customHeaders)}"`;
           } catch {
             return _;
           }
         });
       }
       try {
-        const segAbs = new URL(trimmed, res.finalUrl).toString();
-        const proxied = buildLocalTsProxyUrl(segAbs, customHeaders);
-        if (!firstSegProxyUrl) firstSegProxyUrl = proxied;
+        const unwrapped = unpackProxyTarget(trimmed);
+        const segAbs = unwrapped.url || new URL(trimmed, res.finalUrl).toString();
+        const proxied = buildLocalTsProxyUrl(segAbs, unwrapped.headers || customHeaders);
+        if (!firstSegProxyUrl) {
+          firstSegProxyUrl = proxied;
+          firstSegAbsUrl = segAbs;
+        }
         return proxied;
       } catch {
         return line;
@@ -207,6 +308,7 @@ async function prepareHlsPlaylistForFfmpeg(absUrl, customHeaders = {}) {
     if (!firstSegProxyUrl) return null;
     return {
       firstSegProxyUrl,
+      firstSegAbsUrl,
       rewrittenM3u8Text: rewrittenLines.join('\n'),
       durationSec: Math.round(durationSec),
     };
@@ -236,13 +338,53 @@ export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) 
   }
 
   const probePromise = (async () => {
+    // 1. Ultra-fast pure JS MPEG-TS PMT probe (0ms from RAM cache or single 64KB Range read)
+    const hlsPrep = await prepareHlsPlaylistForFfmpeg(absUrl, hdrs);
+    if (hlsPrep?.firstSegAbsUrl) {
+      try {
+        let segBuf = getRamEntry(hlsPrep.firstSegAbsUrl)?.buf || null;
+        if (!segBuf) {
+          const r = await undiciFetch(hlsPrep.firstSegAbsUrl, {
+            dispatcher: proxyHttpAgent,
+            headers: {
+              'User-Agent': hdrs['User-Agent'] || hdrs['user-agent'] || DEFAULT_UA,
+              ...hdrs,
+              Range: 'bytes=0-65535',
+            },
+            redirect: 'follow',
+            signal: AbortSignal.timeout(3000),
+          });
+          if (r.ok || r.status === 206) {
+            segBuf = Buffer.from(await r.arrayBuffer());
+          }
+        }
+        const tsInfo = parseMpegTsMediaInfo(segBuf);
+        if (tsInfo && tsInfo.audioTracks.length > 0) {
+          const info = {
+            available: true,
+            formatName: 'hls',
+            durationSec: hlsPrep.durationSec || 0,
+            videoCodec: tsInfo.videoCodec,
+            audioCodec: tsInfo.audioTracks[0].codec,
+            width: 0,
+            height: 0,
+            audioTracks: tsInfo.audioTracks,
+            copyableVideo: ['h264', 'avc', 'hevc', 'h265'].includes(tsInfo.videoCodec),
+            needsRemux: false,
+          };
+          probeCache.set(absUrl, { at: Date.now(), info });
+          return info;
+        }
+      } catch {
+        // Fall through cleanly to ffprobe
+      }
+    }
+
     const { ffprobe } = await findFfmpegBins();
     if (!ffprobe) {
       return { available: false, needsRemux: /\.(mkv|avi|flv|wmv|ts)(\?|$)/i.test(absUrl) };
     }
 
-    // For HLS playlists (including hls_mps with .jpg MPEG-TS segments), probe the first TS segment directly
-    const hlsPrep = await prepareHlsPlaylistForFfmpeg(absUrl, hdrs);
     const probeTarget = hlsPrep?.firstSegProxyUrl || absUrl;
     const args = [
       '-v',
@@ -250,19 +392,19 @@ export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) 
       '-print_format',
       'json',
       '-analyzeduration',
-      '2500000',
+      '800000',
       '-probesize',
-      '2000000',
+      '786432',
       '-show_format',
       '-show_streams',
       ...(hlsPrep ? [] : ['-headers', buildFfmpegHeadersArg(hdrs)]),
       '-rw_timeout',
-      '7000000',
+      '4500000',
       probeTarget,
     ];
 
     try {
-      const { stdout } = await execFileAsync(ffprobe, args, { timeout: 9000, maxBuffer: 2 * 1024 * 1024 });
+      const { stdout } = await execFileAsync(ffprobe, args, { timeout: 6000, maxBuffer: 2 * 1024 * 1024 });
       const parsed = JSON.parse(stdout || '{}');
       const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
       const video = streams.find((s) => s.codec_type === 'video');

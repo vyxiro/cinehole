@@ -792,6 +792,7 @@ app.post('/api/streams/prewarm', async (req, res) => {
     const { url, headers, title, imdbId, tmdbId, type, season, episode } = req.body || {};
     if (url) {
       const ok = await prewarmStreamUrl(String(url), headers || null);
+      void inspectMediaStream(String(url), headers || null).catch(() => {});
       res.json({ ok });
       return;
     }
