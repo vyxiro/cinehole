@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search as SearchIcon, RefreshCw, X, Trash2 } from 'lucide-react';
+import { Check, ChevronDown, Search as SearchIcon, RefreshCw, X, Trash2 } from 'lucide-react';
 import { addonsApi, extensionsApi, normalizeExtensionItem } from '../api/client';
 import { useApp } from '../context/AppContext';
 import type { MediaItem } from '../types';
@@ -13,11 +13,13 @@ let cachedSections: Array<{ title: string; items: MediaItem[]; badge?: string }>
 
 export function HomePage() {
   const navigate = useNavigate();
-  const { state, removeHistoryItem, clearHistory } = useApp();
+  const { state, updateSettings, removeHistoryItem, clearHistory, notify } = useApp();
   const [sections, setSections] = useState<Array<{ title: string; items: MediaItem[]; badge?: string }>>(cachedSections);
   const [heroItems, setHeroItems] = useState<MediaItem[]>(cachedHero);
   const [loading, setLoading] = useState(cachedSections.length === 0);
   const [error, setError] = useState<string | null>(null);
+  const [catalogModalOpen, setCatalogModalOpen] = useState(false);
+  const [catalogQuery, setCatalogQuery] = useState('');
   const [viewAll, setViewAll] = useState<{ title: string; items: MediaItem[] } | null>(null);
 
   const activeExt =
@@ -61,7 +63,7 @@ export function HomePage() {
           if (!Array.isArray(list) || list.length === 0) continue;
           const mapped = list.map((r) => normalizeExtensionItem(r, activeExt.packageName));
           if (k.toLowerCase() === 'trending') extTrending = mapped;
-          out.push({ title: k, items: mapped, badge: activeExt.name });
+          out.push({ title: k, items: mapped });
         }
       }
 
@@ -137,6 +139,25 @@ export function HomePage() {
                 <span style={{ fontSize: 22, fontWeight: 800, color: '#fff', textShadow: '0 2px 10px rgba(0,0,0,0.6)' }}>
                   CineHole
                 </span>
+                {activeExt && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCatalogQuery('');
+                      setCatalogModalOpen(true);
+                    }}
+                    className="pill-btn ghost"
+                    style={{
+                      padding: '5px 12px',
+                      fontSize: 12.5,
+                      borderColor: 'rgba(255,255,255,0.22)',
+                      background: 'rgba(0,0,0,0.45)',
+                    }}
+                  >
+                    <span>{activeExt.name}</span>
+                    <ChevronDown size={14} />
+                  </button>
+                )}
               </div>
             }
             topRight={
@@ -230,6 +251,70 @@ export function HomePage() {
             ))}
           </div>
         </>
+      )}
+
+      {catalogModalOpen && state && (
+        <div className="modal-backdrop" onClick={() => setCatalogModalOpen(false)}>
+          <div className="modal-card" style={{ maxWidth: 480, maxHeight: '80vh', display: 'flex', flexDirection: 'column' }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700 }}>Browse Home Catalogs</h2>
+              <button type="button" className="icon-circle" onClick={() => setCatalogModalOpen(false)}>
+                <X size={18} />
+              </button>
+            </div>
+            <input
+              className="input"
+              placeholder="Filter channels & catalogs..."
+              value={catalogQuery}
+              onChange={(e) => setCatalogQuery(e.target.value)}
+              style={{ marginBottom: 12, height: 38, fontSize: 13 }}
+            />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', paddingRight: 4 }}>
+              {state.extensions
+                .filter(
+                  (ext) =>
+                    ext.enabled !== false &&
+                    (!catalogQuery.trim() || ext.name.toLowerCase().includes(catalogQuery.trim().toLowerCase())),
+                )
+                .map((ext) => {
+                  const selected = ext.packageName === activeExt?.packageName;
+                  return (
+                    <button
+                      key={ext.packageName}
+                      type="button"
+                      onClick={() => {
+                        void updateSettings({ activeExtensionId: ext.packageName });
+                        setCatalogModalOpen(false);
+                        notify('Home Catalog Switched', ext.name, 'success');
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '11px 14px',
+                        borderRadius: 12,
+                        border: selected ? '1px solid var(--primary)' : '1px solid var(--border-strong)',
+                        background: selected ? 'var(--primary-glow)' : 'var(--bg-elevated)',
+                        color: 'var(--text)',
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 600, fontSize: 14.5 }}>{ext.name}</div>
+                        {ext.categories && ext.categories.length > 0 && (
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            {ext.categories.slice(0, 3).join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                      {selected && <Check size={16} style={{ color: 'var(--primary)', flexShrink: 0 }} />}
+                    </button>
+                  );
+                })}
+            </div>
+          </div>
+        </div>
       )}
 
       {viewAll && (

@@ -112,6 +112,7 @@ app.put('/api/state', async (req, res) => {
       if (patch.settings && typeof patch.settings === 'object') {
         const PERSONAL_KEYS = [
           'theme',
+          'activeExtensionId',
           'watchHistoryEnabled',
           'preferredSubtitleLang',
           'subtitleFontSize',

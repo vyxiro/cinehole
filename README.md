@@ -1,6 +1,9 @@
 # CineHole
 
-Full-stack web media streaming client & extension engine with pre-loaded SkyStream, Nuvio, and Stremio libraries, a local WebAssembly search/packet worker, God-Speed mirror racing, accurate IMDb + year search, Dual-Audio/multi-language switching, and a VLC-grade HTTP range cache + FFmpeg live remux engine.
+**Live App:** https://cinehole.onrender.com/  
+**GitHub Repository:** https://github.com/vyxiro/cinehole
+
+Full-stack web media streaming client & extension engine with pre-loaded SkyStream, Nuvio, and Stremio libraries, a local WebAssembly search/packet worker, fast mirror racing, accurate IMDb + year search, Dual-Audio/multi-language switching, private cookie-isolated watch history, and adaptive HLS / FFmpeg compatibility playback.
 
 ## Quick Start (Local)
 
