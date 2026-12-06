@@ -183,6 +183,7 @@ export function PlayerPage() {
   const [skipSegments, setSkipSegments] = useState<SkipSegment[]>([]);
 
   const [audioTracks, setAudioTracks] = useState<Array<{ index: number; codec: string; lang: string; title: string }>>([]);
+  const [audioProbeStatus, setAudioProbeStatus] = useState<'idle' | 'scanning' | 'done' | 'error'>('idle');
   const [activeAudioIndex, setActiveAudioIndex] = useState(0);
   const [hlsAudioTracks, setHlsAudioTracks] = useState<Array<{ index: number; title: string; lang: string }>>([]);
   const [activeHlsAudioIndex, setActiveHlsAudioIndex] = useState(0);
@@ -246,10 +247,12 @@ export function PlayerPage() {
 
   const activeAudioDisplay = useMemo(() => {
     if (hlsAudioTracks.length > 1) {
-      return hlsAudioTracks.find((t) => t.index === activeHlsAudioIndex)?.title || `Audio (${hlsAudioTracks.length})`;
+      const t = hlsAudioTracks.find((x) => x.index === activeHlsAudioIndex)?.title || `Audio (${hlsAudioTracks.length})`;
+      return t.replace(/\s*\([^)]*\)$/, '').trim();
     }
     if (audioTracks.length > 1) {
-      return audioTracks.find((t) => t.index === activeAudioIndex)?.title || `Audio (${audioTracks.length})`;
+      const t = audioTracks.find((x) => x.index === activeAudioIndex)?.title || `Audio (${audioTracks.length})`;
+      return t.replace(/\s*\([^)]*\)$/, '').trim();
     }
     if (selectedPreferredLang && selectedPreferredLang !== 'all' && languageOptions.length > 0) {
       return selectedPreferredLang;
@@ -521,10 +524,32 @@ export function PlayerPage() {
 
   useEffect(() => {
     setAudioTracks([]);
+    setAudioProbeStatus('idle');
     setHlsAudioTracks([]);
     setActiveAudioIndex(0);
     setActiveHlsAudioIndex(0);
   }, [activeStream?.url]);
+
+  // Automatically inspect embedded audio tracks if user opens Language drawer while tracks weren't probed yet
+  useEffect(() => {
+    if (drawer !== 'audio' || !activeStream?.url) return;
+    if (hlsAudioTracks.length > 1 || audioTracks.length > 0 || audioProbeStatus === 'scanning') return;
+    let cancelled = false;
+    setAudioProbeStatus('scanning');
+    void vlcApi
+      .inspect(activeStream.rawUrl || activeStream.url, activeStream.headers || null)
+      .then((probe) => {
+        if (cancelled) return;
+        if (probe.audioTracks?.length) setAudioTracks(probe.audioTracks);
+        setAudioProbeStatus('done');
+      })
+      .catch(() => {
+        if (!cancelled) setAudioProbeStatus('error');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [drawer, activeStream?.url, activeStream?.rawUrl, activeStream?.headers, hlsAudioTracks.length, audioTracks.length, audioProbeStatus]);
 
   // Load media cleanly via optimal VLC Web Engine (HLS Worker / MPEG-TS MSE / Parallel Direct / VLC FFmpeg Remux)
   useEffect(() => {
@@ -723,6 +748,7 @@ export function PlayerPage() {
         remuxOffsetRef.current = 0;
         startPlayWithHls(rawOrProxy, desiredResume, false);
         // Inspect muxed TS segments in background (essential for hls_mps multi-audio playlists without #EXT-X-MEDIA tags!)
+        setAudioProbeStatus('scanning');
         void vlcApi
           .inspect(rawOrProxy, activeStream.headers)
           .then((probe) => {
@@ -730,6 +756,7 @@ export function PlayerPage() {
             if (probe.durationSec && !duration) setDuration(probe.durationSec);
             if (probe.audioTracks?.length) {
               setAudioTracks(probe.audioTracks);
+              setAudioProbeStatus('done');
               const prefLang = selectedPreferredLangRef.current;
               if (!manualAudioOverrideRef.current && prefLang && probe.audioTracks.length > 1) {
                 const matchedTrack = findMatchingAudioTrack(probe.audioTracks, prefLang);
@@ -744,6 +771,8 @@ export function PlayerPage() {
                   return;
                 }
               }
+            } else {
+              setAudioProbeStatus('done');
             }
             if (probe.videoCodec || probe.audioCodec) {
               setCodecSummary((prev) => ({
@@ -753,7 +782,9 @@ export function PlayerPage() {
               }));
             }
           })
-          .catch(() => {});
+          .catch(() => {
+            if (!cancelled) setAudioProbeStatus('error');
+          });
         return;
       }
 
@@ -809,12 +840,14 @@ export function PlayerPage() {
         }
       } else {
         // Non-blocking ffprobe check on direct MP4 streams so Dual-Audio tracks appear AND match preferred language!
+        setAudioProbeStatus('scanning');
         void vlcApi
           .inspect(rawOrProxy, activeStream.headers)
           .then((probe) => {
             if (cancelled) return;
             if (probe.audioTracks?.length) {
               setAudioTracks(probe.audioTracks);
+              setAudioProbeStatus('done');
               const prefLang = selectedPreferredLangRef.current;
               if (!manualAudioOverrideRef.current && prefLang && probe.audioTracks.length > 1) {
                 const matchedTrack = findMatchingAudioTrack(probe.audioTracks, prefLang);
@@ -829,6 +862,8 @@ export function PlayerPage() {
                   return;
                 }
               }
+            } else {
+              setAudioProbeStatus('done');
             }
             if (probe.videoCodec || probe.audioCodec) {
               setCodecSummary((prev) => ({
@@ -838,7 +873,9 @@ export function PlayerPage() {
               }));
             }
           })
-          .catch(() => {});
+          .catch(() => {
+            if (!cancelled) setAudioProbeStatus('error');
+          });
       }
 
       // Path E: Direct Hardware MP4 / Native MKV via CineHole VLC Parallel Range Cache
@@ -1808,18 +1845,27 @@ export function PlayerPage() {
 
                 {hlsAudioTracks.length <= 1 && audioTracks.length <= 1 && (
                   <div style={{ fontSize: 13, color: 'var(--text-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px', borderRadius: 12, background: 'var(--bg-elevated)', gap: 8 }}>
-                    <span>
-                      {audioTracks.length === 1 || hlsAudioTracks.length === 1
-                        ? 'Single Audio Track Only'
-                        : 'Current Audio'}
-                    </span>
-                    <span className="badge primary">
-                      {audioTracks[0]?.title ||
-                        hlsAudioTracks[0]?.title ||
-                        (activeStreamEnriched?.languages?.length === 1 && !activeStreamEnriched.isDualAudio
-                          ? activeStreamEnriched.languages[0]
-                          : 'Original Audio')}
-                    </span>
+                    {audioProbeStatus === 'scanning' ? (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                        <Loader2 size={14} className="spin" style={{ color: 'var(--primary)' }} />
+                        Detecting available audio languages...
+                      </span>
+                    ) : (
+                      <>
+                        <span>
+                          {audioTracks.length === 1 || hlsAudioTracks.length === 1
+                            ? 'Single Audio Track Only'
+                            : 'Current Audio'}
+                        </span>
+                        <span className="badge primary">
+                          {audioTracks[0]?.title ||
+                            hlsAudioTracks[0]?.title ||
+                            (activeStreamEnriched?.languages?.length === 1 && !activeStreamEnriched.isDualAudio
+                              ? activeStreamEnriched.languages[0]
+                              : 'Original Audio')}
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
 
@@ -1887,33 +1933,16 @@ export function PlayerPage() {
                   </div>
                 </div>
 
-                {hlsAudioTracks.length <= 1 && audioTracks.length === 0 && (
+                {audioProbeStatus === 'error' && hlsAudioTracks.length <= 1 && audioTracks.length === 0 && (
                   <button
                     type="button"
                     className="pill-btn"
                     style={{ alignSelf: 'flex-start', padding: '6px 12px', fontSize: 12 }}
-                    onClick={async () => {
-                      showOsd('Scanning embedded audio tracks...');
-                      try {
-                        const probe = await vlcApi.inspect(
-                          activeStream.rawUrl || activeStream.url,
-                          activeStream.headers || null,
-                        );
-                        const tracks = probe.audioTracks || [];
-                        if (tracks.length > 0) setAudioTracks(tracks);
-                        showOsd(
-                          tracks.length > 1
-                            ? `Found ${tracks.length} audio tracks`
-                            : tracks.length === 1
-                              ? `Only 1 audio track (${tracks[0].title})`
-                              : 'No extra tracks detected in this stream',
-                        );
-                      } catch {
-                        showOsd('Track scan unavailable for this stream');
-                      }
+                    onClick={() => {
+                      setAudioProbeStatus('idle');
                     }}
                   >
-                    Scan Container for Hidden Audio Tracks
+                    Retry Audio Track Detection
                   </button>
                 )}
               </div>

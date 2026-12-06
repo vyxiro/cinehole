@@ -14,6 +14,7 @@ const DEFAULT_UA =
 
 let cachedBins = null;
 const probeCache = new Map(); // url -> { at, info }
+const inflightProbes = new Map(); // url -> Promise<info>
 const activeSessions = new Map(); // sessionId -> { id, dir, proc, rawUrl, durationSec, startSec, lastTouch, killed }
 const MAX_ACTIVE_SESSIONS = 3;
 const IDLE_TIMEOUT_MS = 45_000;
@@ -230,95 +231,104 @@ export async function inspectMediaStream(maybeProxiedUrl, customHeaders = null) 
   if (cached && Date.now() - cached.at < 10 * 60_000) {
     return cached.info;
   }
-
-  const { ffprobe } = await findFfmpegBins();
-  if (!ffprobe) {
-    return { available: false, needsRemux: /\.(mkv|avi|flv|wmv|ts)(\?|$)/i.test(absUrl) };
+  if (inflightProbes.has(absUrl)) {
+    return inflightProbes.get(absUrl);
   }
 
-  // For HLS playlists (including hls_mps with .jpg MPEG-TS segments), probe the first TS segment directly
-  const hlsPrep = await prepareHlsPlaylistForFfmpeg(absUrl, hdrs);
-  const probeTarget = hlsPrep?.firstSegProxyUrl || absUrl;
-  const args = [
-    '-v',
-    'quiet',
-    '-print_format',
-    'json',
-    '-analyzeduration',
-    '2500000',
-    '-probesize',
-    '2000000',
-    '-show_format',
-    '-show_streams',
-    ...(hlsPrep ? [] : ['-headers', buildFfmpegHeadersArg(hdrs)]),
-    '-rw_timeout',
-    '6000000',
-    probeTarget,
-  ];
-
-  try {
-    const { stdout } = await execFileAsync(ffprobe, args, { timeout: 7500, maxBuffer: 2 * 1024 * 1024 });
-    const parsed = JSON.parse(stdout || '{}');
-    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
-    const video = streams.find((s) => s.codec_type === 'video');
-    const audioTracks = streams.filter((s) => s.codec_type === 'audio');
-    const audio = audioTracks[0];
-    const fmt = String(parsed.format?.format_name || '').toLowerCase();
-    const durationSec =
-      hlsPrep?.durationSec > 0
-        ? hlsPrep.durationSec
-        : parsed.format?.duration
-          ? Number(parsed.format.duration)
-          : 0;
-
-    const vCodec = String(video?.codec_name || '').toLowerCase();
-    const aCodec = String(audio?.codec_name || '').toLowerCase();
-    const isHls = Boolean(hlsPrep) || fmt.includes('hls') || fmt.includes('applehttp');
-    const unsupportedAudio =
-      Boolean(aCodec) && !['aac', 'mp3', 'opus', 'vorbis', 'flac'].includes(aCodec);
-    const copyableVideo = ['h264', 'avc', 'hevc', 'h265'].includes(vCodec);
-
-    // Chrome can struggle with MKV+AC3/DTS/E-AC3 or multi-audio DTS or raw MPEG-TS
-    const needsRemux =
-      !isHls &&
-      (unsupportedAudio ||
-        fmt.includes('avi') ||
-        fmt.includes('flv') ||
-        fmt.includes('asf') ||
-        (fmt.includes('matroska') && (unsupportedAudio || vCodec === 'hevc' || vCodec === 'h265' || audioTracks.length > 1)));
-
-    const formattedTracks = audioTracks.map((a, idx) => ({
-      index: idx,
-      codec: a.codec_name || 'audio',
-      channels: Number(a.channels || 0),
-      lang: a.tags?.language || a.tags?.LANGUAGE || 'und',
-      title: formatAudioTrackTitle(a, idx),
-    }));
-
-    const info = {
-      available: true,
-      formatName: isHls ? 'hls' : fmt,
-      durationSec: Number.isFinite(durationSec) ? Math.floor(durationSec) : 0,
-      videoCodec: vCodec || 'unknown',
-      audioCodec: aCodec || 'unknown',
-      width: Number(video?.width || 0),
-      height: Number(video?.height || 0),
-      audioTracks: formattedTracks,
-      copyableVideo,
-      needsRemux,
-    };
-    if (formattedTracks.length > 0 || vCodec) {
-      probeCache.set(absUrl, { at: Date.now(), info });
+  const probePromise = (async () => {
+    const { ffprobe } = await findFfmpegBins();
+    if (!ffprobe) {
+      return { available: false, needsRemux: /\.(mkv|avi|flv|wmv|ts)(\?|$)/i.test(absUrl) };
     }
-    return info;
-  } catch {
-    return {
-      available: true,
-      needsRemux: /\.(mkv|avi|flv|wmv)(\?|$)/i.test(absUrl),
-      copyableVideo: true,
-      durationSec: 0,
-    };
-  }
+
+    // For HLS playlists (including hls_mps with .jpg MPEG-TS segments), probe the first TS segment directly
+    const hlsPrep = await prepareHlsPlaylistForFfmpeg(absUrl, hdrs);
+    const probeTarget = hlsPrep?.firstSegProxyUrl || absUrl;
+    const args = [
+      '-v',
+      'quiet',
+      '-print_format',
+      'json',
+      '-analyzeduration',
+      '2500000',
+      '-probesize',
+      '2000000',
+      '-show_format',
+      '-show_streams',
+      ...(hlsPrep ? [] : ['-headers', buildFfmpegHeadersArg(hdrs)]),
+      '-rw_timeout',
+      '7000000',
+      probeTarget,
+    ];
+
+    try {
+      const { stdout } = await execFileAsync(ffprobe, args, { timeout: 9000, maxBuffer: 2 * 1024 * 1024 });
+      const parsed = JSON.parse(stdout || '{}');
+      const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+      const video = streams.find((s) => s.codec_type === 'video');
+      const audioTracks = streams.filter((s) => s.codec_type === 'audio');
+      const audio = audioTracks[0];
+      const fmt = String(parsed.format?.format_name || '').toLowerCase();
+      const durationSec =
+        hlsPrep?.durationSec > 0
+          ? hlsPrep.durationSec
+          : parsed.format?.duration
+            ? Number(parsed.format.duration)
+            : 0;
+
+      const vCodec = String(video?.codec_name || '').toLowerCase();
+      const aCodec = String(audio?.codec_name || '').toLowerCase();
+      const isHls = Boolean(hlsPrep) || fmt.includes('hls') || fmt.includes('applehttp');
+      const unsupportedAudio =
+        Boolean(aCodec) && !['aac', 'mp3', 'opus', 'vorbis', 'flac'].includes(aCodec);
+      const copyableVideo = ['h264', 'avc', 'hevc', 'h265'].includes(vCodec);
+
+      const needsRemux =
+        !isHls &&
+        (unsupportedAudio ||
+          fmt.includes('avi') ||
+          fmt.includes('flv') ||
+          fmt.includes('asf') ||
+          (fmt.includes('matroska') && (unsupportedAudio || vCodec === 'hevc' || vCodec === 'h265' || audioTracks.length > 1)));
+
+      const formattedTracks = audioTracks.map((a, idx) => ({
+        index: idx,
+        codec: a.codec_name || 'audio',
+        channels: Number(a.channels || 0),
+        lang: a.tags?.language || a.tags?.LANGUAGE || 'und',
+        title: formatAudioTrackTitle(a, idx),
+      }));
+
+      const info = {
+        available: true,
+        formatName: isHls ? 'hls' : fmt,
+        durationSec: Number.isFinite(durationSec) ? Math.floor(durationSec) : 0,
+        videoCodec: vCodec || 'unknown',
+        audioCodec: aCodec || 'unknown',
+        width: Number(video?.width || 0),
+        height: Number(video?.height || 0),
+        audioTracks: formattedTracks,
+        copyableVideo,
+        needsRemux,
+      };
+      if (formattedTracks.length > 0 || vCodec) {
+        probeCache.set(absUrl, { at: Date.now(), info });
+      }
+      return info;
+    } catch {
+      return {
+        available: true,
+        needsRemux: /\.(mkv|avi|flv|wmv)(\?|$)/i.test(absUrl),
+        copyableVideo: true,
+        durationSec: 0,
+      };
+    } finally {
+      inflightProbes.delete(absUrl);
+    }
+  })();
+
+  inflightProbes.set(absUrl, probePromise);
+  return probePromise;
 }
 
 async function stopSession(sessionId) {
