@@ -20,6 +20,7 @@ import {
 import {
   addonsApi,
   anilistApi,
+  enrichStreamLanguages,
   extensionsApi,
   godSpeedApi,
   normalizeAnilistItem,
@@ -37,6 +38,7 @@ interface ProviderSourceCard {
   title: string;
   posterUrl?: string;
   streams: StreamSource[];
+  backups?: StreamSource[];
 }
 
 function youtubeEmbedUrl(raw: string): string | null {
@@ -267,10 +269,37 @@ export function DetailsPage() {
     if (ep?.streams?.length) directStreams = ep.streams;
     else if (!ep && item.streams?.length) directStreams = item.streams;
 
+    const buildSourceCards = (list: StreamSource[]): ProviderSourceCard[] => {
+      // Group cleanly by Provider + Primary Language so multi-language providers expose each language directly
+      const byGroup = new Map<string, { prov: string; streams: StreamSource[] }>();
+      for (const s of list) {
+        const prov = (s.provider || s.source || 'Fast Mirror').replace(/^(Nuvio|Stremio)\s*·\s*/i, '').trim();
+        const langTag = s.isDualAudio ? 'Dual Audio' : s.languages?.[0] || '';
+        const groupKey = `${prov}__${langTag}`;
+        const existing = byGroup.get(groupKey);
+        if (existing) {
+          existing.streams.push(s);
+        } else {
+          byGroup.set(groupKey, { prov, streams: [s] });
+        }
+      }
+      const out: ProviderSourceCard[] = [];
+      byGroup.forEach(({ prov, streams }, groupKey) => {
+        out.push({
+          id: `prov_${groupKey}`,
+          providerName: prov,
+          title: ep ? `${item.title} · S${ep.season}E${ep.episode}` : item.title,
+          posterUrl: ep?.posterUrl || item.posterUrl,
+          streams,
+        });
+      });
+      return out;
+    };
+
     const rebuildCards = (allStreams: StreamSource[]) => {
       if (cancelled) return;
       latestRaceStreams = allStreams;
-      const merged = [...directStreams, ...allStreams];
+      const merged = [...directStreams, ...allStreams].map((s) => enrichStreamLanguages(s, item.title));
       const byUrl = new Set<string>();
       const deduped: StreamSource[] = [];
       for (const s of merged) {
@@ -280,26 +309,7 @@ export function DetailsPage() {
         deduped.push(s);
       }
       setRankedStreams(deduped);
-
-      // Group verified streams cleanly by provider while preserving overall fastest order
-      const byProv = new Map<string, StreamSource[]>();
-      for (const s of deduped) {
-        const prov = (s.provider || s.source || 'Fast Mirror').replace(/^(Nuvio|Stremio)\s*·\s*/i, '');
-        const arr = byProv.get(prov) || [];
-        arr.push(s);
-        byProv.set(prov, arr);
-      }
-      const nextCards: ProviderSourceCard[] = [];
-      byProv.forEach((list, prov) => {
-        nextCards.push({
-          id: `prov_${prov}`,
-          providerName: prov,
-          title: ep ? `${item.title} · S${ep.season}E${ep.episode}` : item.title,
-          posterUrl: ep?.posterUrl || item.posterUrl,
-          streams: list,
-        });
-      });
-      setSources(nextCards);
+      setSources(buildSourceCards(deduped));
     };
 
     if (directStreams.length > 0) {
@@ -384,21 +394,23 @@ export function DetailsPage() {
   const filteredSources = useMemo(() => {
     if (selectedLanguage === 'all') return sources;
     const ep = selectedEpisode;
-    const byProv = new Map<string, StreamSource[]>();
+    const byGroup = new Map<string, { prov: string; streams: StreamSource[] }>();
     for (const s of filteredStreams) {
-      const prov = (s.provider || s.source || 'Fast Mirror').replace(/^(Nuvio|Stremio)\s*·\s*/i, '');
-      const arr = byProv.get(prov) || [];
-      arr.push(s);
-      byProv.set(prov, arr);
+      const prov = (s.provider || s.source || 'Fast Mirror').replace(/^(Nuvio|Stremio)\s*·\s*/i, '').trim();
+      const langTag = s.isDualAudio ? 'Dual Audio' : s.languages?.[0] || '';
+      const groupKey = `${prov}__${langTag}`;
+      const existing = byGroup.get(groupKey);
+      if (existing) existing.streams.push(s);
+      else byGroup.set(groupKey, { prov, streams: [s] });
     }
     const out: ProviderSourceCard[] = [];
-    byProv.forEach((list, prov) => {
+    byGroup.forEach(({ prov, streams }, groupKey) => {
       out.push({
-        id: `prov_${prov}`,
+        id: `prov_${groupKey}`,
         providerName: prov,
         title: ep ? `${item?.title || ''} · S${ep.season}E${ep.episode}` : item?.title || '',
         posterUrl: ep?.posterUrl || item?.posterUrl,
-        streams: list,
+        streams,
       });
     });
     return out;
@@ -707,12 +719,12 @@ export function DetailsPage() {
                     onClick={() => {
                       const orderedBackups = [
                         ...src.streams,
-                        ...rankedStreams.filter((r) => !src.streams.some((x) => x.url === r.url)),
+                        ...prioritizedBackups.filter((r) => !src.streams.some((x) => x.url === r.url)),
                       ];
                       if (src.streams.length === 1) {
                         launchStream(src.streams[0], orderedBackups, selectedEpisode);
                       } else {
-                        setActiveSourcePicker({ ...src, streams: orderedBackups });
+                        setActiveSourcePicker({ ...src, backups: orderedBackups });
                       }
                     }}
                   >
@@ -848,8 +860,17 @@ export function DetailsPage() {
                     type="button"
                     onClick={() => {
                       setSelectedEpisode(ep);
-                      if (ep.streams?.[0]) {
-                        launchStream(ep.streams[0], ep.streams, ep);
+                      if (ep.streams?.length) {
+                        const enrichedEps = ep.streams.map((s) => enrichStreamLanguages(s, item.title));
+                        const chosen =
+                          selectedLanguage === 'all'
+                            ? enrichedEps[0]
+                            : enrichedEps.find((s) =>
+                                selectedLanguage === 'Dual Audio'
+                                  ? s.isDualAudio
+                                  : s.languages?.includes(selectedLanguage) || s.isDualAudio,
+                              ) || enrichedEps[0];
+                        launchStream(chosen, enrichedEps, ep);
                       } else {
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }
@@ -1050,7 +1071,9 @@ export function DetailsPage() {
                   type="button"
                   className="pill-btn"
                   style={{ borderRadius: 12, justifyContent: 'space-between' }}
-                  onClick={() => launchStream(s, activeSourcePicker.streams, selectedEpisode)}
+                  onClick={() =>
+                    launchStream(s, activeSourcePicker.backups || activeSourcePicker.streams, selectedEpisode)
+                  }
                 >
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.source}</span>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>

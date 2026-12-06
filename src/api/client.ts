@@ -636,3 +636,64 @@ export const vlcApi = {
   closeSession: (sessionId: string) =>
     fetch(`/api/vlc/session/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }).catch(() => {}),
 };
+
+const CLIENT_LANG_MATCHERS: Array<[string, RegExp]> = [
+  ['English', /\b(english|eng)\b/i],
+  ['Hindi', /\b(hindi|hin)\b/i],
+  ['Tamil', /\b(tamil|tam)\b/i],
+  ['Telugu', /\b(telugu|tel)\b/i],
+  ['Malayalam', /\b(malayalam|mal)\b/i],
+  ['Kannada', /\b(kannada|kan)\b/i],
+  ['Bengali', /\b(bengali|ben)\b/i],
+  ['Punjabi', /\b(punjabi|pun)\b/i],
+  ['Marathi', /\b(marathi|mar)\b/i],
+  ['Japanese', /\b(japanese|jap|jpn)\b/i],
+  ['Korean', /\b(korean|kor)\b/i],
+  ['Spanish', /\b(spanish|esp|latino|castellano)\b/i],
+  ['French', /\b(french|fre|vf|vostfr)\b/i],
+  ['German', /\b(german|ger|deutsch)\b/i],
+  ['Italian', /\b(italian|ita)\b/i],
+  ['Portuguese', /\b(portuguese|por|dublado)\b/i],
+  ['Arabic', /\b(arabic|arab|ara)\b/i],
+  ['Indonesian', /\b(indonesian|indo|sub[\s._-]*indo)\b/i],
+  ['Turkish', /\b(turkish|tur)\b/i],
+  ['Russian', /\b(russian|rus)\b/i],
+];
+
+export function enrichStreamLanguages(stream: StreamSource, titleHint?: string): StreamSource {
+  const rec = stream as unknown as Record<string, unknown>;
+  const hay = [
+    stream.source,
+    stream.quality,
+    stream.description,
+    stream.provider,
+    rec.language,
+    rec.lang,
+    rec.audio,
+    stream.rawUrl,
+    stream.url,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const found = new Set<string>(Array.isArray(stream.languages) ? stream.languages : []);
+  for (const [label, re] of CLIENT_LANG_MATCHERS) {
+    if (re.test(hay)) found.add(label);
+  }
+  // If direct extension stream gave generic source like "NM Hub - 1080p", check media title hint like "Dhindora [Hindi]"
+  if (found.size === 0 && titleHint) {
+    for (const [label, re] of CLIENT_LANG_MATCHERS) {
+      if (re.test(titleHint)) found.add(label);
+    }
+  }
+  const explicitDual =
+    /\b(dual[\s._-]*audio|multi[\s._-]*audio|dual\s*lang|multi\s*lang|multi\s*dub|hin[\s._+&/-]+eng|eng[\s._+&/-]+hin)\b/i.test(
+      `${hay} ${titleHint || ''}`,
+    );
+  const languages = Array.from(found);
+  return {
+    ...stream,
+    languages,
+    isDualAudio: Boolean(stream.isDualAudio || explicitDual || languages.length >= 2),
+  };
+}

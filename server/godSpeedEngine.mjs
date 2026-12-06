@@ -34,6 +34,7 @@ const LANG_MATCHERS = [
   ['Kannada', /\b(kannada|kan)\b/i],
   ['Bengali', /\b(bengali|ben)\b/i],
   ['Punjabi', /\b(punjabi|pun)\b/i],
+  ['Marathi', /\b(marathi|mar)\b/i],
   ['Japanese', /\b(japanese|jap|jpn)\b/i],
   ['Korean', /\b(korean|kor)\b/i],
   ['Spanish', /\b(spanish|esp|latino|castellano)\b/i],
@@ -47,12 +48,26 @@ const LANG_MATCHERS = [
   ['Russian', /\b(russian|rus)\b/i],
 ];
 
+const SHORT_CODE_LANGS = [
+  ['English', /[\[\(]\s*en\s*[\]\)]/i],
+  ['Hindi', /[\[\(]\s*hi\s*[\]\)]/i],
+  ['Tamil', /[\[\(]\s*ta\s*[\]\)]/i],
+  ['Telugu', /[\[\(]\s*te\s*[\]\)]/i],
+  ['Malayalam', /[\[\(]\s*ml\s*[\]\)]/i],
+  ['Kannada', /[\[\(]\s*kn\s*[\]\)]/i],
+  ['Japanese', /[\[\(]\s*ja\s*[\]\)]/i],
+  ['Korean', /[\[\(]\s*ko\s*[\]\)]/i],
+];
+
 export function detectStreamLanguages(stream) {
   const hay = [
     stream?.source,
     stream?.quality,
     stream?.description,
     stream?.provider,
+    stream?.language,
+    stream?.lang,
+    stream?.audio,
     stream?.rawUrl,
     stream?.url,
   ]
@@ -61,6 +76,11 @@ export function detectStreamLanguages(stream) {
 
   const languages = [];
   for (const [label, re] of LANG_MATCHERS) {
+    if (re.test(hay) && !languages.includes(label)) {
+      languages.push(label);
+    }
+  }
+  for (const [label, re] of SHORT_CODE_LANGS) {
     if (re.test(hay) && !languages.includes(label)) {
       languages.push(label);
     }

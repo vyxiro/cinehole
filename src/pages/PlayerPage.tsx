@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
@@ -26,7 +26,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { addonsApi, godSpeedApi, skipApi, subtitleApi, vlcApi } from '../api/client';
+import { addonsApi, enrichStreamLanguages, godSpeedApi, skipApi, subtitleApi, vlcApi } from '../api/client';
 import { useApp } from '../context/AppContext';
 import type { Episode, MediaItem, SkipSegment, StreamSource, SubtitleTrack } from '../types';
 
@@ -94,6 +94,7 @@ export function PlayerPage() {
   const failedUrlsRef = useRef<Set<string>>(new Set());
   const nextEpWarmedRef = useRef<string>('');
   const remuxOffsetRef = useRef<number>(0);
+  const switchResumeSecRef = useRef<number | null>(null);
 
   const [activeStream, setActiveStream] = useState<StreamSource | null>(routeState?.stream || null);
   const [activeEpisode, setActiveEpisode] = useState<Episode | undefined>(routeState?.episode);
@@ -134,7 +135,35 @@ export function PlayerPage() {
   );
 
   const item = routeState?.item;
-  const allStreams = routeState?.allStreams || (activeStream ? [activeStream] : []);
+  const allStreams = useMemo(() => {
+    const raw = routeState?.allStreams || (activeStream ? [activeStream] : []);
+    return raw.map((s) => enrichStreamLanguages(s, item?.title));
+  }, [routeState?.allStreams, activeStream, item?.title]);
+
+  const activeStreamEnriched = useMemo(
+    () => (activeStream ? enrichStreamLanguages(activeStream, item?.title) : null),
+    [activeStream, item?.title],
+  );
+
+  const languageOptions = useMemo(() => {
+    const map = new Map<string, StreamSource>();
+    for (const s of allStreams) {
+      if (s.isDualAudio && !map.has('Dual Audio')) map.set('Dual Audio', s);
+      for (const l of s.languages || []) {
+        if (!map.has(l)) map.set(l, s);
+      }
+    }
+    return Array.from(map.entries()).map(([lang, bestStream]) => ({ lang, bestStream }));
+  }, [allStreams]);
+
+  const switchToStream = (nextStream: StreamSource, osdMsg?: string) => {
+    const cur = Math.floor(currentTime);
+    if (cur > 3) switchResumeSecRef.current = cur;
+    remuxOffsetRef.current = 0;
+    setRemuxTrigger(null);
+    setActiveStream(nextStream);
+    if (osdMsg) showOsd(osdMsg);
+  };
 
   const showOsd = (msg: string) => {
     setOsdText(msg);
@@ -319,7 +348,10 @@ export function PlayerPage() {
         video.src = playlistUrl;
         video.onloadedmetadata = () => {
           setBuffering(false);
-          if (!isRemux && resumeAtSec > 5 && video.duration > resumeAtSec + 10) video.currentTime = resumeAtSec;
+          if (!isRemux && resumeAtSec > 2 && (!video.duration || video.duration > resumeAtSec + 4)) {
+            video.currentTime = resumeAtSec;
+          }
+          switchResumeSecRef.current = null;
           video.playbackRate = speed;
           void video.play().catch(() => {});
         };
@@ -370,9 +402,10 @@ export function PlayerPage() {
         }
         clearStallTimer();
         setBuffering(false);
-        if (!isRemux && resumeAtSec > 5 && video.duration > resumeAtSec + 10) {
+        if (!isRemux && resumeAtSec > 2 && (!video.duration || video.duration > resumeAtSec + 4)) {
           video.currentTime = resumeAtSec;
         }
+        switchResumeSecRef.current = null;
         video.playbackRate = speed;
         void video.play().catch(() => {});
       });
@@ -425,9 +458,10 @@ export function PlayerPage() {
       }
 
       // Path B: Adaptive HLS (.m3u8)
+      const desiredResume = switchResumeSecRef.current ?? (routeState?.resumeSec || 0);
       if (looksLikeHls) {
         remuxOffsetRef.current = 0;
-        startPlayWithHls(rawOrProxy, routeState?.resumeSec || 0, false);
+        startPlayWithHls(rawOrProxy, desiredResume, false);
         return;
       }
 
@@ -450,6 +484,10 @@ export function PlayerPage() {
         video.onloadedmetadata = () => {
           clearStallTimer();
           setBuffering(false);
+          if (desiredResume > 2 && (!video.duration || video.duration > desiredResume + 4)) {
+            video.currentTime = desiredResume;
+          }
+          switchResumeSecRef.current = null;
           video.playbackRate = speed;
           void video.play().catch(() => {});
         };
@@ -503,9 +541,10 @@ export function PlayerPage() {
         clearStallTimer();
         setBuffering(false);
         if (video.duration && Number.isFinite(video.duration)) setDuration(video.duration);
-        if (routeState?.resumeSec && routeState.resumeSec > 5 && video.duration > routeState.resumeSec + 10) {
-          video.currentTime = routeState.resumeSec;
+        if (desiredResume > 2 && (!video.duration || video.duration > desiredResume + 4)) {
+          video.currentTime = desiredResume;
         }
+        switchResumeSecRef.current = null;
         video.playbackRate = speed;
         void video.play().catch(() => {});
       };
@@ -1083,20 +1122,18 @@ export function PlayerPage() {
             >
               <Lock size={14} /> <span className="player-btn-label">Lock</span>
             </button>
-            {(hlsAudioTracks.length > 1 ||
-              audioTracks.length > 1 ||
-              allStreams.some((s) => s.isDualAudio || (s.languages && s.languages.length > 0))) && (
-              <button type="button" className="pill-btn ghost" onClick={() => setDrawer('audio')}>
-                <AudioLines size={14} />{' '}
-                <span className="player-btn-label">
-                  {hlsAudioTracks.length > 1
-                    ? `Audio (${hlsAudioTracks.length})`
-                    : audioTracks.length > 1
-                      ? `Audio (${audioTracks.length})`
-                      : 'Language'}
-                </span>
-              </button>
-            )}
+            <button type="button" className="pill-btn ghost" onClick={() => setDrawer('audio')}>
+              <AudioLines size={14} />{' '}
+              <span className="player-btn-label">
+                {hlsAudioTracks.length > 1
+                  ? `Audio (${hlsAudioTracks.length})`
+                  : audioTracks.length > 1
+                    ? `Audio (${audioTracks.length})`
+                    : activeStreamEnriched?.isDualAudio
+                      ? 'Dual Audio'
+                      : activeStreamEnriched?.languages?.[0] || 'Audio'}
+              </span>
+            </button>
             {item.episodes && item.episodes.length > 0 && (
               <button type="button" className="pill-btn ghost" onClick={() => setDrawer('episodes')}>
                 <ListVideo size={15} /> <span className="player-btn-label">Episodes</span>
@@ -1289,9 +1326,7 @@ export function PlayerPage() {
                       borderColor: s.url === activeStream.url ? 'var(--primary)' : undefined,
                     }}
                     onClick={() => {
-                      remuxOffsetRef.current = 0;
-                      setRemuxTrigger(null);
-                      setActiveStream(s);
+                      switchToStream(s);
                       setDrawer('none');
                     }}
                   >
@@ -1311,11 +1346,11 @@ export function PlayerPage() {
             )}
 
             {drawer === 'audio' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 {hlsAudioTracks.length > 1 && (
                   <>
                     <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                      Audio Tracks
+                      Embedded Audio Tracks
                     </div>
                     {hlsAudioTracks.map((tr) => (
                       <button
@@ -1342,7 +1377,7 @@ export function PlayerPage() {
                 {audioTracks.length > 1 && (
                   <>
                     <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                      Audio Tracks
+                      Dual-Audio File Tracks
                     </div>
                     {audioTracks.map((tr) => (
                       <button
@@ -1368,59 +1403,115 @@ export function PlayerPage() {
                   </>
                 )}
 
+                {languageOptions.length > 0 && (
+                  <>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
+                      Available Languages (1-Click Switch)
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                      {languageOptions.map(({ lang, bestStream }) => {
+                        const isCur =
+                          lang === 'Dual Audio'
+                            ? activeStreamEnriched?.isDualAudio
+                            : activeStreamEnriched?.languages?.includes(lang);
+                        return (
+                          <button
+                            key={`pick_lang_${lang}`}
+                            type="button"
+                            className={`pill-btn${isCur ? ' primary' : ''}`}
+                            style={{ padding: '7px 14px', fontSize: 13 }}
+                            onClick={() => {
+                              // First check if an embedded audio track matches this language!
+                              const code = lang.slice(0, 2).toLowerCase();
+                              const embeddedHls = hlsAudioTracks.find(
+                                (t) => t.title.toLowerCase().includes(lang.toLowerCase()) || t.lang.toLowerCase().startsWith(code),
+                              );
+                              if (embeddedHls && hlsRef.current && hlsAudioTracks.length > 1) {
+                                hlsRef.current.audioTrack = embeddedHls.index;
+                                setActiveHlsAudioIndex(embeddedHls.index);
+                                showOsd(`Audio: ${lang}`);
+                                setDrawer('none');
+                                return;
+                              }
+                              const embeddedFile = audioTracks.find(
+                                (t) => t.title.toLowerCase().includes(lang.toLowerCase()) || t.lang.toLowerCase().startsWith(code),
+                              );
+                              if (embeddedFile && audioTracks.length > 1) {
+                                setActiveAudioIndex(embeddedFile.index);
+                                setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
+                                showOsd(`Audio: ${lang}`);
+                                setDrawer('none');
+                                return;
+                              }
+                              if (bestStream.url !== activeStream.url) {
+                                switchToStream(bestStream, `Language: ${lang}`);
+                              } else {
+                                showOsd(`Playing: ${lang}`);
+                              }
+                              setDrawer('none');
+                            }}
+                          >
+                            {lang}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+
                 {allStreams.some((s) => s.url !== activeStream.url && (s.isDualAudio || (s.languages && s.languages.length > 0))) && (
                   <>
                     <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginTop: 4 }}>
-                      Language Options
+                      All Language Sources
                     </div>
-                    {allStreams
-                      .filter((s) => s.isDualAudio || (s.languages && s.languages.length > 0))
-                      .slice(0, 12)
-                      .map((s, idx) => (
-                        <button
-                          key={`lang_mirror_${idx}`}
-                          type="button"
-                          className="pill-btn"
-                          style={{
-                            borderRadius: 12,
-                            justifyContent: 'space-between',
-                            borderColor: s.url === activeStream.url ? 'var(--primary)' : undefined,
-                          }}
-                          onClick={() => {
-                            remuxOffsetRef.current = 0;
-                            setRemuxTrigger(null);
-                            setActiveStream(s);
-                            setDrawer('none');
-                          }}
-                        >
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.source}</span>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                            {s.isDualAudio && (
-                              <span className="badge" style={{ color: '#fbbf24', borderColor: 'rgba(251,191,36,0.35)' }}>
-                                Dual
-                              </span>
-                            )}
-                            {s.languages?.length ? <span className="badge">{s.languages.join('/')}</span> : null}
-                            {s.quality && <span className="badge accent">{s.quality}</span>}
-                          </div>
-                        </button>
-                      ))}
+                    <div className="thin-scrollbar" style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 210, overflowY: 'auto' }}>
+                      {allStreams
+                        .filter((s) => s.isDualAudio || (s.languages && s.languages.length > 0))
+                        .slice(0, 14)
+                        .map((s, idx) => (
+                          <button
+                            key={`lang_mirror_${idx}`}
+                            type="button"
+                            className="pill-btn"
+                            style={{
+                              borderRadius: 12,
+                              justifyContent: 'space-between',
+                              borderColor: s.url === activeStream.url ? 'var(--primary)' : undefined,
+                            }}
+                            onClick={() => {
+                              switchToStream(s, s.languages?.[0] ? `Audio: ${s.languages[0]}` : undefined);
+                              setDrawer('none');
+                            }}
+                          >
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.source}</span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                              {s.isDualAudio && (
+                                <span className="badge" style={{ color: '#fbbf24', borderColor: 'rgba(251,191,36,0.35)' }}>
+                                  Dual
+                                </span>
+                              )}
+                              {s.languages?.length ? <span className="badge">{s.languages.join('/')}</span> : null}
+                              {s.quality && <span className="badge accent">{s.quality}</span>}
+                            </div>
+                          </button>
+                        ))}
+                    </div>
                   </>
                 )}
 
                 {hlsAudioTracks.length <= 1 && audioTracks.length <= 1 && (
                   <div style={{ fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                    Choose a dubbed version above or{' '}
+                    {languageOptions.length === 0 && 'No extra dubbed streams found for this link. '}
                     <button
                       type="button"
                       className="pill-btn"
-                      style={{ display: 'inline-flex', padding: '2px 8px', fontSize: 12, marginLeft: 4 }}
+                      style={{ display: 'inline-flex', padding: '4px 10px', fontSize: 12 }}
                       onClick={() => {
                         setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
                         setDrawer('none');
                       }}
                     >
-                      Load All Audio Tracks
+                      Scan Embedded Audio Tracks
                     </button>
                   </div>
                 )}
