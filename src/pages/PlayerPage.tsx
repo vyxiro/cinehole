@@ -45,6 +45,7 @@ interface PlayerRouteState {
   stream: StreamSource;
   allStreams?: StreamSource[];
   preferredLanguage?: string;
+  activeAudioIndex?: number;
   resumeSec?: number;
 }
 
@@ -108,6 +109,25 @@ function findMatchingAudioTrack<T extends { index: number; title: string; lang: 
         titleL.includes(a),
     );
   });
+}
+
+function extractCanonicalLanguage(title?: string, langCode?: string): string {
+  const titleL = (title || '').toLowerCase();
+  const langL = (langCode || '').toLowerCase();
+  for (const [key, aliases] of Object.entries(LANGUAGE_ALIASES)) {
+    if (
+      aliases.some(
+        (a) =>
+          langL === a ||
+          langL.startsWith(`${a}-`) ||
+          langL.startsWith(`${a}_`) ||
+          titleL.includes(a),
+      )
+    ) {
+      return key.charAt(0).toUpperCase() + key.slice(1);
+    }
+  }
+  return '';
 }
 
 function getEngineLabel(mode: EngineMode): string {
@@ -184,7 +204,7 @@ export function PlayerPage() {
 
   const [audioTracks, setAudioTracks] = useState<Array<{ index: number; codec: string; lang: string; title: string }>>([]);
   const [audioProbeStatus, setAudioProbeStatus] = useState<'idle' | 'scanning' | 'done' | 'error'>('idle');
-  const [activeAudioIndex, setActiveAudioIndex] = useState(0);
+  const [activeAudioIndex, setActiveAudioIndex] = useState(effectiveState?.activeAudioIndex ?? 0);
   const [hlsAudioTracks, setHlsAudioTracks] = useState<Array<{ index: number; title: string; lang: string }>>([]);
   const [activeHlsAudioIndex, setActiveHlsAudioIndex] = useState(0);
   const [selectedPreferredLang, setSelectedPreferredLang] = useState<string>(
@@ -196,13 +216,16 @@ export function PlayerPage() {
   const selectedPreferredLangRef = useRef(selectedPreferredLang);
   selectedPreferredLangRef.current = selectedPreferredLang;
   const manualAudioOverrideRef = useRef(false);
+  const prevStreamUrlRef = useRef(activeStream?.url || '');
   const [codecSummary, setCodecSummary] = useState<{ video?: string; audio?: string; res?: string }>({});
   const [showStats, setShowStats] = useState(false);
   const [osdText, setOsdText] = useState<string | null>(null);
   const [drawer, setDrawer] = useState<'none' | 'sources' | 'episodes' | 'subtitles' | 'quality' | 'audio'>('none');
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [remuxTrigger, setRemuxTrigger] = useState<{ startSec: number; forceTranscode: boolean; nonce: number } | null>(
-    null,
+    effectiveState?.activeAudioIndex && effectiveState.activeAudioIndex > 0
+      ? { startSec: Math.floor(effectiveState?.resumeSec || 0), forceTranscode: false, nonce: Date.now() }
+      : null,
   );
 
   const item = effectiveState?.item;
@@ -523,6 +546,9 @@ export function PlayerPage() {
   }, []);
 
   useEffect(() => {
+    const nextUrl = activeStream?.url || '';
+    if (prevStreamUrlRef.current === nextUrl) return;
+    prevStreamUrlRef.current = nextUrl;
     setAudioTracks([]);
     setAudioProbeStatus('idle');
     setHlsAudioTracks([]);
@@ -994,9 +1020,10 @@ export function PlayerPage() {
       stream: activeStream,
       allStreams,
       preferredLanguage: selectedPreferredLang || undefined,
+      activeAudioIndex,
       resumeSec: Math.floor(currentTime || effectiveState?.resumeSec || 0),
     });
-  }, [item, activeEpisode, activeStream, allStreams, selectedPreferredLang]);
+  }, [item, activeEpisode, activeStream, allStreams, selectedPreferredLang, activeAudioIndex]);
 
   // Save Watch Progress
   useEffect(() => {
@@ -1014,6 +1041,7 @@ export function PlayerPage() {
           stream: activeStream,
           allStreams,
           preferredLanguage: selectedPreferredLang || undefined,
+          activeAudioIndex,
           resumeSec: pos,
         });
       }
@@ -1029,7 +1057,7 @@ export function PlayerPage() {
       });
     }, 5000);
     return () => window.clearInterval(id);
-  }, [item, activeEpisode, activeStream, allStreams, selectedPreferredLang, duration, recordWatchProgress]);
+  }, [item, activeEpisode, activeStream, allStreams, selectedPreferredLang, activeAudioIndex, duration, recordWatchProgress]);
 
   const seekToTime = (targetSec: number) => {
     const clamped = Math.max(0, Math.min(duration || 10000, targetSec));
@@ -1802,6 +1830,12 @@ export function PlayerPage() {
                         className={`pill-btn${activeHlsAudioIndex === tr.index ? ' primary' : ''}`}
                         style={{ borderRadius: 12, justifyContent: 'space-between' }}
                         onClick={() => {
+                          const canon = extractCanonicalLanguage(tr.title, tr.lang);
+                          if (canon) {
+                            setSelectedPreferredLang(canon);
+                            selectedPreferredLangRef.current = canon;
+                            void updateSettings({ preferredAudioLang: canon });
+                          }
                           switchHlsAudioImmediately(tr.index, tr.title);
                           setDrawer('none');
                         }}
@@ -1826,6 +1860,12 @@ export function PlayerPage() {
                         style={{ borderRadius: 12, justifyContent: 'space-between' }}
                         onClick={() => {
                           manualAudioOverrideRef.current = true;
+                          const canon = extractCanonicalLanguage(tr.title, tr.lang);
+                          if (canon) {
+                            setSelectedPreferredLang(canon);
+                            selectedPreferredLangRef.current = canon;
+                            void updateSettings({ preferredAudioLang: canon });
+                          }
                           setActiveAudioIndex(tr.index);
                           setRemuxTrigger({
                             startSec: Math.floor(currentTime),

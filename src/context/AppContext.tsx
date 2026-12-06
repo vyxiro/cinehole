@@ -33,6 +33,8 @@ function readLocalProfile(): {
   bookmarks?: MediaItem[];
   theme?: 'dark' | 'light';
   activeExtensionId?: string;
+  preferredAudioLang?: string;
+  preferredSubtitleLang?: string;
 } | null {
   try {
     const raw = localStorage.getItem(LOCAL_PROFILE_KEY);
@@ -51,6 +53,8 @@ function writeLocalProfile(next: AppState) {
         bookmarks: next.bookmarks || [],
         theme: next.settings?.theme || 'dark',
         activeExtensionId: next.settings?.activeExtensionId || '',
+        preferredAudioLang: next.settings?.preferredAudioLang || 'Original',
+        preferredSubtitleLang: next.settings?.preferredSubtitleLang || 'en',
       }),
     );
   } catch {
@@ -81,6 +85,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const local = readLocalProfile();
       const patchSettings: Partial<AppSettings> = {};
       if (local?.theme && local.theme !== s.settings?.theme) patchSettings.theme = local.theme;
+      if (local?.preferredAudioLang && local.preferredAudioLang !== s.settings?.preferredAudioLang) {
+        patchSettings.preferredAudioLang = local.preferredAudioLang;
+      }
+      if (local?.preferredSubtitleLang && local.preferredSubtitleLang !== s.settings?.preferredSubtitleLang) {
+        patchSettings.preferredSubtitleLang = local.preferredSubtitleLang;
+      }
       if (
         local?.activeExtensionId &&
         s.extensions.some((e) => e.packageName === local.activeExtensionId) &&

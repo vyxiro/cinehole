@@ -771,6 +771,7 @@ export interface WatchSessionSnapshot {
   stream: StreamSource;
   allStreams?: StreamSource[];
   preferredLanguage?: string;
+  activeAudioIndex?: number;
   resumeSec?: number;
   savedAt: number;
 }
