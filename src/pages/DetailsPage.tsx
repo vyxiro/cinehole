@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Bookmark,
   BookmarkCheck,
   Calendar,
+  ChevronLeft,
+  ChevronRight,
   Clapperboard,
   Clock,
   Film,
@@ -82,6 +84,7 @@ export function DetailsPage() {
   const [selectedLanguage, setSelectedLanguage] = useState<string>('all');
   const [activeSourcePicker, setActiveSourcePicker] = useState<ProviderSourceCard | null>(null);
   const [trailerUrl, setTrailerUrl] = useState<string | null>(null);
+  const sourcesScrollRef = useRef<HTMLDivElement>(null);
 
   const tmdbKey = state?.settings.tmdbApiKey || '';
 
@@ -643,20 +646,54 @@ export function DetailsPage() {
             </div>
           )}
 
-          {/* Inline Sources — cleanly ordered */}
+          {/* Inline Sources — cleanly ordered with desktop & touch scroll */}
           <section aria-label="Sources">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-              <span style={{ fontSize: 16, fontWeight: 700 }}>Sources</span>
-              {selectedEpisode && (
-                <span className="badge">
-                  S{selectedEpisode.season}·E{selectedEpisode.episode}
-                </span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginBottom: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 16, fontWeight: 700 }}>Sources</span>
+                {selectedEpisode && (
+                  <span className="badge">
+                    S{selectedEpisode.season}·E{selectedEpisode.episode}
+                  </span>
+                )}
+                {resolvingSources && <Loader2 size={14} className="spin" style={{ color: 'var(--primary)' }} />}
+              </div>
+              {filteredSources.length > 1 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="icon-circle"
+                    style={{ width: 32, height: 32 }}
+                    aria-label="Scroll sources left"
+                    onClick={() => sourcesScrollRef.current?.scrollBy({ left: -460, behavior: 'smooth' })}
+                  >
+                    <ChevronLeft size={16} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-circle"
+                    style={{ width: 32, height: 32 }}
+                    aria-label="Scroll sources right"
+                    onClick={() => sourcesScrollRef.current?.scrollBy({ left: 460, behavior: 'smooth' })}
+                  >
+                    <ChevronRight size={16} />
+                  </button>
+                </div>
               )}
-              {resolvingSources && <Loader2 size={14} className="spin" style={{ color: 'var(--primary)' }} />}
             </div>
 
             {filteredSources.length > 0 ? (
-              <div className="shelf-scroll no-scrollbar" style={{ paddingBottom: 4 }}>
+              <div
+                ref={sourcesScrollRef}
+                className="shelf-scroll thin-scrollbar"
+                style={{ paddingBottom: 8 }}
+                onWheel={(e) => {
+                  const el = sourcesScrollRef.current;
+                  if (el && Math.abs(e.deltaY) > Math.abs(e.deltaX) && el.scrollWidth > el.clientWidth) {
+                    el.scrollLeft += e.deltaY;
+                  }
+                }}
+              >
                 {filteredSources.map((src, srcIdx) => (
                   <button
                     key={src.id}
@@ -683,10 +720,10 @@ export function DetailsPage() {
                       <img
                         src={src.posterUrl}
                         alt={src.title}
-                        style={{ width: 64, height: '100%', objectFit: 'cover', flexShrink: 0 }}
+                        style={{ width: 64, alignSelf: 'stretch', objectFit: 'cover', flexShrink: 0 }}
                       />
                     ) : (
-                      <div style={{ width: 64, height: '100%', display: 'grid', placeItems: 'center', background: 'var(--surface-2)' }}>
+                      <div style={{ width: 64, alignSelf: 'stretch', display: 'grid', placeItems: 'center', background: 'var(--surface-2)', flexShrink: 0 }}>
                         <Film size={20} />
                       </div>
                     )}
@@ -698,6 +735,7 @@ export function DetailsPage() {
                         display: 'flex',
                         flexDirection: 'column',
                         justifyContent: 'space-between',
+                        gap: 6,
                       }}
                     >
                       <div
@@ -713,26 +751,21 @@ export function DetailsPage() {
                         {src.title}
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className="badge accent" style={{ fontSize: 10 }}>
+                        <span className="badge accent" style={{ fontSize: 10, whiteSpace: 'nowrap' }}>
                           {src.providerName}
                         </span>
                         {src.streams[0]?.isDualAudio && (
-                          <span className="badge" style={{ fontSize: 10, color: '#fbbf24', borderColor: 'rgba(251,191,36,0.4)' }}>
+                          <span className="badge" style={{ fontSize: 10, color: '#fbbf24', borderColor: 'rgba(251,191,36,0.4)', whiteSpace: 'nowrap' }}>
                             Dual Audio
                           </span>
                         )}
                         {!src.streams[0]?.isDualAudio && src.streams[0]?.languages?.[0] && (
-                          <span className="badge" style={{ fontSize: 10 }}>
+                          <span className="badge" style={{ fontSize: 10, whiteSpace: 'nowrap' }}>
                             {src.streams[0].languages[0]}
                           </span>
                         )}
-                        {src.streams[0]?.speedLabel && (
-                          <span className="badge" style={{ fontSize: 10, color: '#10b981', borderColor: 'rgba(16,185,129,0.4)' }}>
-                            {src.streams[0].speedLabel}
-                          </span>
-                        )}
                         {src.streams.length > 1 && (
-                          <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                          <span style={{ fontSize: 10, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
                             {src.streams.length} links
                           </span>
                         )}
@@ -996,8 +1029,12 @@ export function DetailsPage() {
       {/* Quality / Link Picker Modal when a source card has multiple streams */}
       {activeSourcePicker && (
         <div className="modal-backdrop" onClick={() => setActiveSourcePicker(null)}>
-          <div className="modal-card" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+          <div
+            className="modal-card"
+            style={{ maxWidth: 480, maxHeight: '78vh', display: 'flex', flexDirection: 'column' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexShrink: 0 }}>
               <div>
                 <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>{activeSourcePicker.providerName}</h3>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>{activeSourcePicker.title}</div>
@@ -1006,7 +1043,7 @@ export function DetailsPage() {
                 <X size={16} />
               </button>
             </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="thin-scrollbar" style={{ display: 'flex', flexDirection: 'column', gap: 8, overflowY: 'auto', paddingRight: 4 }}>
               {activeSourcePicker.streams.map((s, idx) => (
                 <button
                   key={`${s.url}_${idx}`}
@@ -1015,22 +1052,17 @@ export function DetailsPage() {
                   style={{ borderRadius: 12, justifyContent: 'space-between' }}
                   onClick={() => launchStream(s, activeSourcePicker.streams, selectedEpisode)}
                 >
-                  <span>{s.source}</span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.source}</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
                     {s.isDualAudio && (
-                      <span className="badge" style={{ color: '#fbbf24', borderColor: 'rgba(251,191,36,0.4)' }}>
+                      <span className="badge" style={{ color: '#fbbf24', borderColor: 'rgba(251,191,36,0.4)', whiteSpace: 'nowrap' }}>
                         Dual Audio
                       </span>
                     )}
                     {s.languages && s.languages.length > 0 && (
-                      <span className="badge">{s.languages.join(' / ')}</span>
+                      <span className="badge" style={{ whiteSpace: 'nowrap' }}>{s.languages.join(' / ')}</span>
                     )}
-                    {s.speedLabel && (
-                      <span className="badge" style={{ color: '#10b981', borderColor: 'rgba(16,185,129,0.4)' }}>
-                        {s.speedLabel}
-                      </span>
-                    )}
-                    {s.quality && <span className="badge accent">{s.quality}</span>}
+                    {s.quality && <span className="badge accent" style={{ whiteSpace: 'nowrap' }}>{s.quality}</span>}
                     <Play size={14} />
                   </div>
                 </button>

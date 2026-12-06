@@ -560,8 +560,9 @@ textarea {
     height: 102px !important;
   }
   .source-card {
-    flex: 0 0 214px !important;
-    height: 86px !important;
+    flex: 0 0 244px !important;
+    min-height: 92px !important;
+    height: auto !important;
   }
   .sky-hero-top {
     padding: 14px 16px !important;
@@ -656,10 +657,11 @@ textarea {
   justify-content: space-between;
 }
 
-/* Source Cards on Details Page (matching tv/details_2.png) */
+/* Source Cards on Details Page */
 .source-card {
-  flex: 0 0 236px;
-  height: 92px;
+  flex: 0 0 264px;
+  min-height: 96px;
+  height: auto;
   display: flex;
   background: rgba(18, 18, 24, 0.88);
   border: 1px solid var(--border-strong);
@@ -670,6 +672,22 @@ textarea {
   color: var(--text);
   padding: 0;
   transition: border-color 0.18s ease, transform 0.18s ease;
+}
+
+.thin-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
+}
+.thin-scrollbar::-webkit-scrollbar {
+  height: 6px;
+  width: 6px;
+}
+.thin-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.24);
+  border-radius: 999px;
+}
+.thin-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 [data-theme='light'] .source-card {
