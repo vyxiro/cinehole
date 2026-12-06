@@ -3,7 +3,6 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import Hls from 'hls.js';
 import mpegts from 'mpegts.js';
 import {
-  Activity,
   ArrowLeft,
   AudioLines,
   Captions,
@@ -24,10 +23,8 @@ import {
   VolumeX,
   Wrench,
   X,
-  Zap,
 } from 'lucide-react';
 import { addonsApi, godSpeedApi, skipApi, subtitleApi, vlcApi } from '../api/client';
-import { isLocalWasmActive } from '../lib/wasmEngine';
 import { useApp } from '../context/AppContext';
 import type { Episode, MediaItem, SkipSegment, StreamSource, SubtitleTrack } from '../types';
 
@@ -63,13 +60,13 @@ function fmtTime(sec: number): string {
 function getEngineLabel(mode: EngineMode): string {
   switch (mode) {
     case 'hls':
-      return 'VLC HLS.js Worker';
+      return 'Adaptive HD';
     case 'mpegts':
-      return 'VLC MPEG-TS MSE';
+      return 'Live Stream';
     case 'remux':
-      return 'VLC FFmpeg Live Remux';
+      return 'Compatibility Mode';
     default:
-      return 'VLC Parallel Range';
+      return 'Direct Stream';
   }
 }
 
@@ -856,9 +853,9 @@ export function PlayerPage() {
             backdropFilter: 'blur(8px)',
           }}
         >
-          <Loader2 size={30} className="spin" style={{ color: 'var(--primary)' }} />
-          <span style={{ fontSize: 12, color: '#e5e7eb', fontWeight: 600 }}>
-            {getEngineLabel(engineMode)} · Buffering...
+          <Loader2 size={32} className="spin" style={{ color: 'var(--primary)' }} />
+          <span style={{ fontSize: 13, color: '#e5e7eb', fontWeight: 600 }}>
+            Loading...
           </span>
         </div>
       )}
@@ -868,17 +865,16 @@ export function PlayerPage() {
       {showStats && (
         <div className="vlc-stats-card" onClick={(e) => e.stopPropagation()}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <strong style={{ color: '#fff', fontSize: 13 }}>CineHole VLC Engine Stats</strong>
+            <strong style={{ color: '#fff', fontSize: 13 }}>Stream Info</strong>
             <button type="button" onClick={() => setShowStats(false)} style={{ background: 'none', border: 'none', color: '#9ca3af', cursor: 'pointer' }}>
               <X size={14} />
             </button>
           </div>
-          <div>Engine: <strong style={{ color: 'var(--primary)' }}>{getEngineLabel(engineMode)}</strong></div>
-          <div>Buffered Ahead: <strong style={{ color: '#10b981' }}>+{bufferedAheadSec.toFixed(1)}s</strong></div>
-          <div>Video Codec: <strong>{codecSummary.video || (engineMode === 'hls' ? 'H.264 / HLS' : 'Hardware Native')}</strong> {codecSummary.res ? `(${codecSummary.res})` : ''}</div>
-          <div>Audio Codec: <strong>{codecSummary.audio || 'AAC / Stereo'}</strong> ({Math.round(volumeGain * 100)}%)</div>
-          <div>Local WASM Worker: <strong style={{ color: isLocalWasmActive() ? '#10b981' : '#9ca3af' }}>{isLocalWasmActive() ? 'Active (cinehole_core.wasm)' : 'Worker Standby'}</strong></div>
-          <div>Mirror Latency: <strong>{activeStream.speedLabel || 'Direct'}</strong> · Dropped: <strong>{droppedFrames}</strong></div>
+          <div>Mode: <strong style={{ color: 'var(--primary)' }}>{getEngineLabel(engineMode)}</strong></div>
+          <div>Buffered: <strong style={{ color: '#10b981' }}>+{bufferedAheadSec.toFixed(1)}s</strong></div>
+          <div>Video: <strong>{codecSummary.video || 'HD Video'}</strong> {codecSummary.res ? `(${codecSummary.res})` : ''}</div>
+          <div>Audio: <strong>{codecSummary.audio || 'Stereo'}</strong> ({Math.round(volumeGain * 100)}%)</div>
+          <div>Dropped Frames: <strong>{droppedFrames}</strong></div>
           {engineMode !== 'remux' && (
             <button
               type="button"
@@ -886,10 +882,10 @@ export function PlayerPage() {
               style={{ marginTop: 10, padding: '5px 10px', fontSize: 11.5, width: '100%' }}
               onClick={() => {
                 setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
-                showOsd('Switching to VLC FFmpeg Remux...');
+                showOsd('Switching to compatibility mode...');
               }}
             >
-              <Wrench size={12} /> Force VLC FFmpeg Remux (Fix Audio/MKV)
+              <Wrench size={12} /> Fix Audio / Compatibility Mode
             </button>
           )}
         </div>
@@ -909,7 +905,7 @@ export function PlayerPage() {
           }}
           onClick={(e) => e.stopPropagation()}
         >
-          <div style={{ fontWeight: 700, fontSize: 17, marginBottom: 8 }}>Playback Error</div>
+          <div style={{ fontWeight: 700, fontSize: 17, marginBottom: 8 }}>Playback Unavailable</div>
           <div style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 16 }}>{playerError}</div>
           <div style={{ display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: 10 }}>
             <button
@@ -917,11 +913,11 @@ export function PlayerPage() {
               className="pill-btn primary"
               onClick={() => setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: true, nonce: Date.now() })}
             >
-              <Wrench size={14} /> VLC Safe Transcode
+              <Wrench size={14} /> Safe Playback Mode
             </button>
             {allStreams.length > 1 && (
               <button type="button" className="pill-btn" onClick={() => setDrawer('sources')}>
-                Switch Source ({allStreams.length})
+                Try Another Source ({allStreams.length})
               </button>
             )}
             <button type="button" className="pill-btn" onClick={() => navigate(-1)}>
@@ -953,28 +949,18 @@ export function PlayerPage() {
               <ArrowLeft size={18} />
             </button>
             <div>
-              <div style={{ fontWeight: 700, fontSize: 16, color: '#fff', display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span>{item.title}</span>
-                <span className="badge" style={{ fontSize: 10, color: '#10b981', borderColor: 'rgba(16,185,129,0.4)' }}>
-                  <Zap size={10} /> {getEngineLabel(engineMode)}
-                </span>
+              <div style={{ fontWeight: 700, fontSize: 16, color: '#fff' }}>
+                {item.title}
               </div>
-              <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.72)' }}>
-                {activeEpisode ? `S${activeEpisode.season} · E${activeEpisode.episode} — ${activeEpisode.name} · ` : ''}
-                {activeStream.source} {activeStream.speedLabel ? `(${activeStream.speedLabel})` : ''}
-              </div>
+              {activeEpisode && (
+                <div style={{ fontSize: 12.5, color: 'rgba(255,255,255,0.75)' }}>
+                  S{activeEpisode.season} · E{activeEpisode.episode} — {activeEpisode.name}
+                </div>
+              )}
             </div>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <button
-              type="button"
-              className="pill-btn ghost"
-              title="Toggle VLC Engine Stats (S)"
-              onClick={() => setShowStats((v) => !v)}
-            >
-              <Activity size={14} /> +{bufferedAheadSec.toFixed(0)}s
-            </button>
             {(hlsAudioTracks.length > 1 ||
               audioTracks.length > 1 ||
               allStreams.some((s) => s.isDualAudio || (s.languages && s.languages.length > 0))) && (
@@ -1168,7 +1154,7 @@ export function PlayerPage() {
                       setDrawer('none');
                     }}
                   >
-                    <span>Fix Audio / MKV with VLC FFmpeg Remux</span>
+                    <span>Compatibility Mode (Fix Audio)</span>
                     <Wrench size={14} />
                   </button>
                 )}
@@ -1197,11 +1183,6 @@ export function PlayerPage() {
                         </span>
                       )}
                       {!s.isDualAudio && s.languages?.[0] && <span className="badge">{s.languages[0]}</span>}
-                      {s.speedLabel && (
-                        <span className="badge" style={{ color: '#10b981', borderColor: 'rgba(16,185,129,0.35)' }}>
-                          {s.speedLabel}
-                        </span>
-                      )}
                       {s.quality && <span className="badge accent">{s.quality}</span>}
                     </div>
                   </button>
@@ -1214,7 +1195,7 @@ export function PlayerPage() {
                 {hlsAudioTracks.length > 1 && (
                   <>
                     <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                      Embedded HLS Audio Tracks (Instant Switch)
+                      Audio Tracks
                     </div>
                     {hlsAudioTracks.map((tr) => (
                       <button
@@ -1241,7 +1222,7 @@ export function PlayerPage() {
                 {audioTracks.length > 1 && (
                   <>
                     <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                      Dual-Audio File Tracks (VLC Track Switch)
+                      Audio Tracks
                     </div>
                     {audioTracks.map((tr) => (
                       <button
@@ -1261,7 +1242,7 @@ export function PlayerPage() {
                         }}
                       >
                         <span>{tr.title}</span>
-                        <span className="badge">{tr.lang.toUpperCase()} · {tr.codec}</span>
+                        <span className="badge">{tr.lang.toUpperCase()}</span>
                       </button>
                     ))}
                   </>
@@ -1270,7 +1251,7 @@ export function PlayerPage() {
                 {allStreams.some((s) => s.url !== activeStream.url && (s.isDualAudio || (s.languages && s.languages.length > 0))) && (
                   <>
                     <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase', marginTop: 4 }}>
-                      Switch Language / Dubbed Mirror
+                      Language Options
                     </div>
                     {allStreams
                       .filter((s) => s.isDualAudio || (s.languages && s.languages.length > 0))
@@ -1309,7 +1290,7 @@ export function PlayerPage() {
 
                 {hlsAudioTracks.length <= 1 && audioTracks.length <= 1 && (
                   <div style={{ fontSize: 12.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                    If this video contains multiple embedded languages inside an MP4/HLS container, select another dubbed mirror above or{' '}
+                    Choose a dubbed version above or{' '}
                     <button
                       type="button"
                       className="pill-btn"
@@ -1319,7 +1300,7 @@ export function PlayerPage() {
                         setDrawer('none');
                       }}
                     >
-                      Inspect Tracks via VLC Remux
+                      Load All Audio Tracks
                     </button>
                   </div>
                 )}

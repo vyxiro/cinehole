@@ -10,12 +10,10 @@ import {
   Film,
   Loader2,
   Play,
-  Puzzle,
   RefreshCw,
   Star,
   Tv,
   X,
-  Zap,
 } from 'lucide-react';
 import {
   addonsApi,
@@ -547,8 +545,7 @@ export function DetailsPage() {
 
           {/* Metadata Strip */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
-            <span className="badge accent">{item.sourceOrigin.toUpperCase()}</span>
-            <span className="badge outline">{item.type.toUpperCase()}</span>
+            <span className="badge outline">{item.type === 'series' ? 'TV SERIES' : item.type.toUpperCase()}</span>
             {item.year && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 13 }}>
                 <Calendar size={13} /> {item.year}
@@ -604,41 +601,33 @@ export function DetailsPage() {
                 <>
                   <Play size={16} fill="currentColor" />
                   <span>
-                    {historyEntry && historyEntry.positionSec > 10 ? 'Resume Now' : 'Watch Now'}
+                    {historyEntry && historyEntry.positionSec > 10 ? 'Resume' : 'Play'}
                     {primaryStream.quality ? ` · ${primaryStream.quality}` : ''}
                     {primaryStream.isDualAudio
                       ? ' · Dual Audio'
                       : primaryStream.languages?.[0]
                         ? ` · ${primaryStream.languages[0]}`
                         : ''}
-                    {primaryStream.speedLabel ? ` (${primaryStream.speedLabel})` : ''}
                   </span>
                 </>
               ) : resolvingSources ? (
                 <>
                   <Loader2 size={15} className="spin" />
-                  <span>Finding Fastest Pre-Warmed Source...</span>
+                  <span>Preparing Stream...</span>
                 </>
               ) : (
                 <>
                   <RefreshCw size={15} />
-                  <span>No Fast Direct Stream Found</span>
+                  <span>No Stream Available</span>
                 </>
               )}
             </button>
-
-            {primaryStream && (
-              <span className="pill-badge" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <Zap size={13} style={{ color: '#10b981' }} /> Pre-Selected · {filteredStreams.length} Mirrors
-                {selectedLanguage !== 'all' ? ` (${selectedLanguage})` : ''}
-              </span>
-            )}
           </div>
 
           {availableLanguages.length > 1 && (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
               <span style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-muted)', textTransform: 'uppercase' }}>
-                Audio Language:
+                Audio:
               </span>
               {availableLanguages.map((lang) => (
                 <button
@@ -654,14 +643,10 @@ export function DetailsPage() {
             </div>
           )}
 
-          {/* Inline Available Sources — sorted fastest first */}
-          <section aria-label="Available Sources">
+          {/* Inline Sources — cleanly ordered */}
+          <section aria-label="Sources">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-              <Puzzle size={17} style={{ color: 'var(--primary)' }} />
-              <span style={{ fontSize: 16, fontWeight: 700 }}>Available Sources</span>
-              <span className="badge" style={{ color: 'var(--primary)', borderColor: 'rgba(68,138,255,0.4)' }}>
-                GOD-SPEED
-              </span>
+              <span style={{ fontSize: 16, fontWeight: 700 }}>Sources</span>
               {selectedEpisode && (
                 <span className="badge">
                   S{selectedEpisode.season}·E{selectedEpisode.episode}

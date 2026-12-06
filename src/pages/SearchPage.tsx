@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search as SearchIcon, Loader2, X, Zap } from 'lucide-react';
+import { Search as SearchIcon, Loader2, X } from 'lucide-react';
 import {
   godSpeedApi,
   normalizeAnilistItem,
@@ -21,6 +21,14 @@ interface SearchSectionView {
 
 type SearchTypeFilter = 'all' | 'movie' | 'series' | 'anime';
 
+function friendlySectionTitle(source: string, kind: FastSearchSection['kind']): string {
+  if (kind === 'imdb') return 'Top Results';
+  if (kind === 'anilist') return 'Anime';
+  if (source.startsWith('Movies Catalog')) return 'Movies';
+  if (source.startsWith('Series Catalog')) return 'TV Shows';
+  return source;
+}
+
 function mapFastSections(raw: FastSearchSection[]): SearchSectionView[] {
   const out: SearchSectionView[] = [];
   for (const sec of raw) {
@@ -34,7 +42,7 @@ function mapFastSections(raw: FastSearchSection[]): SearchSectionView[] {
       items = sec.items.map((m) => normalizeExtensionItem(m, sec.packageName!));
     }
     if (items.length > 0) {
-      out.push({ source: sec.source, kind: sec.kind, badge: sec.fastBadge, items });
+      out.push({ source: friendlySectionTitle(sec.source, sec.kind), kind: sec.kind, items });
     }
   }
   return out;
@@ -128,9 +136,6 @@ export function SearchPage() {
     <div className="page-pad">
       <div className="top-bar" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
         <h1 style={{ margin: 0, fontSize: 26, fontWeight: 800 }}>Search</h1>
-        <span className="pill-badge" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <Zap size={13} style={{ color: 'var(--primary)' }} /> Fastest Playable Ranked First
-        </span>
       </div>
 
       <form
@@ -154,7 +159,7 @@ export function SearchPage() {
           className="input"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder='Search exact title, "title 2024", or IMDb ID (tt...) across all libraries...'
+          placeholder='Search movies, TV shows, or anime (e.g. "batman 2022")...'
           style={{ paddingLeft: 44, paddingRight: 44, height: 48, fontSize: 15, borderRadius: 999 }}
           autoFocus
         />
@@ -204,15 +209,12 @@ export function SearchPage() {
             {tab.label}
           </button>
         ))}
-        <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>
-          Tip: Include release year (e.g. <code>batman 2022</code>) for exact pinpointing
-        </span>
       </div>
 
       {loading && (
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--text-muted)', marginBottom: 24 }}>
           <Loader2 size={18} className="spin" style={{ color: 'var(--primary)' }} />
-          <span>Racing IMDb, Cinemeta, Anime, Nuvio &amp; SkyStream for “{submitted || query}”...</span>
+          <span>Searching for “{submitted || query}”...</span>
         </div>
       )}
 
@@ -224,8 +226,7 @@ export function SearchPage() {
 
       {!submitted && !loading && (
         <div className="panel" style={{ color: 'var(--text-muted)', maxWidth: 680 }}>
-          Start typing to search <strong>IMDb Popularity Hits</strong>, <strong>Movies</strong>, <strong>TV Series</strong>,{' '}
-          <strong>Anime</strong>, <strong>Nuvio</strong>, and <strong>SkyStream</strong> — with exact title &amp; year ranking.
+          Search any <strong>Movie</strong>, <strong>TV Show</strong>, or <strong>Anime</strong>. Tip: add the release year (like <code>batman 2022</code>) for exact matching.
         </div>
       )}
 

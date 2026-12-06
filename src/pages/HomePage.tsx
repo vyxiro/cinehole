@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Puzzle, Search as SearchIcon, RefreshCw, X, Sparkles, Trash2 } from 'lucide-react';
+import { Search as SearchIcon, RefreshCw, X, Trash2 } from 'lucide-react';
 import { addonsApi, extensionsApi, normalizeExtensionItem } from '../api/client';
 import { useApp } from '../context/AppContext';
 import type { MediaItem } from '../types';
@@ -13,12 +13,11 @@ let cachedSections: Array<{ title: string; items: MediaItem[]; badge?: string }>
 
 export function HomePage() {
   const navigate = useNavigate();
-  const { state, updateSettings, removeHistoryItem, clearHistory, notify } = useApp();
+  const { state, removeHistoryItem, clearHistory } = useApp();
   const [sections, setSections] = useState<Array<{ title: string; items: MediaItem[]; badge?: string }>>(cachedSections);
   const [heroItems, setHeroItems] = useState<MediaItem[]>(cachedHero);
   const [loading, setLoading] = useState(cachedSections.length === 0);
   const [error, setError] = useState<string | null>(null);
-  const [providerModalOpen, setProviderModalOpen] = useState(false);
   const [viewAll, setViewAll] = useState<{ title: string; items: MediaItem[] } | null>(null);
 
   const activeExt =
@@ -67,10 +66,10 @@ export function HomePage() {
       }
 
       if (popMovies.status === 'fulfilled' && popMovies.value.length > 0) {
-        out.push({ title: 'Popular Movies', items: popMovies.value.slice(0, 24), badge: 'Cinemeta' });
+        out.push({ title: 'Popular Movies', items: popMovies.value.slice(0, 24) });
       }
       if (popSeries.status === 'fulfilled' && popSeries.value.length > 0) {
-        out.push({ title: 'Popular Series', items: popSeries.value.slice(0, 24), badge: 'Cinemeta' });
+        out.push({ title: 'Popular Series', items: popSeries.value.slice(0, 24) });
       }
 
       if (archiveRes.status === 'fulfilled' && archiveRes.value && archiveExt) {
@@ -79,12 +78,11 @@ export function HomePage() {
           out.push({
             title: firstEntry[0],
             items: firstEntry[1].map((r) => normalizeExtensionItem(r, archiveExt.packageName)),
-            badge: archiveExt.name,
           });
         }
       }
       if (kitsuRes.status === 'fulfilled' && kitsuRes.value.length > 0) {
-        out.push({ title: 'Trending Anime', items: kitsuRes.value.slice(0, 24), badge: 'Anime Kitsu' });
+        out.push({ title: 'Trending Anime', items: kitsuRes.value.slice(0, 24) });
       }
 
       const cinemetaHero = popMovies.status === 'fulfilled' ? popMovies.value.slice(0, 8) : [];
@@ -139,28 +137,10 @@ export function HomePage() {
                 <span style={{ fontSize: 22, fontWeight: 800, color: '#fff', textShadow: '0 2px 10px rgba(0,0,0,0.6)' }}>
                   CineHole
                 </span>
-                {activeExt && (
-                  <button
-                    type="button"
-                    onClick={() => setProviderModalOpen(true)}
-                    className="pill-btn ghost"
-                    style={{ padding: '5px 12px', fontSize: 12 }}
-                  >
-                    <Puzzle size={13} /> {activeExt.name}
-                  </button>
-                )}
               </div>
             }
             topRight={
               <>
-                <button
-                  type="button"
-                  className="glass-circle"
-                  onClick={() => setProviderModalOpen(true)}
-                  title="Switch Extension Provider"
-                >
-                  <Puzzle size={17} />
-                </button>
                 <button
                   type="button"
                   className="glass-circle"
@@ -250,58 +230,6 @@ export function HomePage() {
             ))}
           </div>
         </>
-      )}
-
-      {providerModalOpen && state && (
-        <div className="modal-backdrop" onClick={() => setProviderModalOpen(false)}>
-          <div className="modal-card" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-              <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700 }}>Active Extension</h2>
-              <button type="button" className="icon-circle" onClick={() => setProviderModalOpen(false)}>
-                <X size={18} />
-              </button>
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {state.extensions.map((ext) => {
-                const selected = ext.packageName === activeExt?.packageName;
-                return (
-                  <button
-                    key={ext.packageName}
-                    type="button"
-                    onClick={() => {
-                      void updateSettings({ activeExtensionId: ext.packageName });
-                      setProviderModalOpen(false);
-                      notify('Switched Home Provider', ext.name, 'success');
-                    }}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '12px 14px',
-                      borderRadius: 14,
-                      border: selected ? '1px solid var(--primary)' : '1px solid var(--border-strong)',
-                      background: selected ? 'var(--primary-glow)' : 'var(--bg-elevated)',
-                      color: 'var(--text)',
-                      cursor: 'pointer',
-                      textAlign: 'left',
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: 15 }}>{ext.name}</div>
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                        {ext.packageName} · v{ext.version}
-                      </div>
-                    </div>
-                    {selected && <Sparkles size={16} style={{ color: 'var(--primary)' }} />}
-                  </button>
-                );
-              })}
-            </div>
-            <div style={{ marginTop: 14, fontSize: 12.5, color: 'var(--text-muted)', textAlign: 'center' }}>
-              All {state.extensions.length} SkyStream extensions · {state.nuvioPlugins.length} Nuvio scrapers · {state.addons.length} Stremio add-ons pre-loaded
-            </div>
-          </div>
-        </div>
       )}
 
       {viewAll && (

@@ -26,6 +26,31 @@ interface AppContextValue {
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
+const LOCAL_PROFILE_KEY = 'cinehole_personal_profile_v1';
+
+function readLocalProfile(): { history?: WatchHistoryEntry[]; bookmarks?: MediaItem[]; theme?: 'dark' | 'light' } | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_PROFILE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalProfile(next: AppState) {
+  try {
+    localStorage.setItem(
+      LOCAL_PROFILE_KEY,
+      JSON.stringify({
+        history: next.history || [],
+        bookmarks: next.bookmarks || [],
+        theme: next.settings?.theme || 'dark',
+      }),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState | null>(null);
@@ -47,7 +72,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshState = useCallback(async () => {
     try {
       const s = await stateApi.get();
-      setState(s);
+      const local = readLocalProfile();
+      // Restore visitor's browser history/bookmarks seamlessly if cloud container restarted cleanly
+      if (local && s.history.length === 0 && s.bookmarks.length === 0 && (local.history?.length || local.bookmarks?.length)) {
+        const mergedPatch: Partial<AppState> = {
+          history: local.history || [],
+          bookmarks: local.bookmarks || [],
+          ...(local.theme ? { settings: { ...s.settings, theme: local.theme } } : {}),
+        };
+        setState({ ...s, ...mergedPatch });
+        void stateApi.save(mergedPatch).catch(() => {});
+      } else {
+        setState(s);
+        writeLocalProfile(s);
+      }
     } catch (err) {
       console.error('Failed to load state', err);
     } finally {
@@ -66,9 +104,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [state?.settings.theme]);
 
   const updateSettings = useCallback(async (patch: Partial<AppSettings>) => {
-    setState((prev) => (prev ? { ...prev, settings: { ...prev.settings, ...patch } } : prev));
+    setState((prev) => {
+      if (!prev) return prev;
+      const merged = { ...prev, settings: { ...prev.settings, ...patch } };
+      writeLocalProfile(merged);
+      return merged;
+    });
     const next = await stateApi.save({ settings: patch as AppSettings });
     setState(next);
+    writeLocalProfile(next);
   }, []);
 
   const toggleBookmark = useCallback(
@@ -78,10 +122,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const nextBookmarks = exists
         ? state.bookmarks.filter((b) => b.id !== item.id && b.url !== item.url)
         : [item, ...state.bookmarks];
-      setState({ ...state, bookmarks: nextBookmarks });
+      const optimistic = { ...state, bookmarks: nextBookmarks };
+      setState(optimistic);
+      writeLocalProfile(optimistic);
       const next = await stateApi.save({ bookmarks: nextBookmarks });
       setState(next);
-      notify(exists ? 'Removed from Library' : 'Saved to Library', item.title, 'success');
+      writeLocalProfile(next);
+      notify(exists ? 'Removed from My List' : 'Added to My List', item.title, 'success');
     },
     [state, notify],
   );
@@ -97,7 +144,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const record: WatchHistoryEntry = { ...entry, updatedAt: Date.now() };
       const filtered = state.history.filter((h) => h.id !== entry.id);
       const nextHistory = [record, ...filtered].slice(0, 60);
-      setState((prev) => (prev ? { ...prev, history: nextHistory } : prev));
+      const optimistic = { ...state, history: nextHistory };
+      setState(optimistic);
+      writeLocalProfile(optimistic);
       await stateApi.save({ history: nextHistory });
     },
     [state],
@@ -107,18 +156,24 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     async (id: string) => {
       if (!state) return;
       const nextHistory = state.history.filter((h) => h.id !== id);
-      setState({ ...state, history: nextHistory });
+      const optimistic = { ...state, history: nextHistory };
+      setState(optimistic);
+      writeLocalProfile(optimistic);
       const next = await stateApi.save({ history: nextHistory });
       setState(next);
+      writeLocalProfile(next);
     },
     [state],
   );
 
   const clearHistory = useCallback(async () => {
     if (!state) return;
-    setState({ ...state, history: [] });
+    const optimistic = { ...state, history: [] };
+    setState(optimistic);
+    writeLocalProfile(optimistic);
     const next = await stateApi.save({ history: [] });
     setState(next);
+    writeLocalProfile(next);
     notify('Watch history cleared', undefined, 'info');
   }, [state, notify]);
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import JSZip from 'jszip';
-import { loadState, PREINSTALLED_ADDONS } from './storage.mjs';
+import { loadState, PREINSTALLED_ADDONS, ensureUserProfileId, loadUserProfile, updateUserProfile, PROFILES_DIR } from './storage.mjs';
 import { invokeSkyPlugin, resolveRepoUrl } from './skyJsEngine.mjs';
 import { isAllowedPublicUrl, resolveMagicStreamUrl, srtToVtt, getInlineM3u8 } from './proxy.mjs';
 import { ensureMediaIds, rankStreamsList, detectStreamLanguages } from './godSpeedEngine.mjs';
@@ -114,6 +114,18 @@ async function run() {
     },
   );
   assert.ok(svgType.includes('image/svg+xml') && svgBody.includes('Inception'), 'Poster proxy should return SVG fallback card');
+
+  // Verify cookie-based user isolation (history & bookmarks never leak between users)
+  assert.equal(state.history.length, 0, 'Global shared state should not expose personal history');
+  assert.equal(state.bookmarks.length, 0, 'Global shared state should not expose personal bookmarks');
+  let cookieSet = '';
+  const generatedUid = ensureUserProfileId({ headers: {} }, { setHeader: (k, v) => { if (k === 'Set-Cookie') cookieSet = v; } });
+  assert.ok(cookieSet.includes(`cinehole_uid=${generatedUid}`), 'Should issue Set-Cookie for new visitors');
+  await updateUserProfile('test_user_a', (p) => ({ ...p, history: [{ id: 'movie1', title: 'Inception' }] }));
+  const profileB = await loadUserProfile('test_user_b');
+  assert.equal(profileB.history.length, 0, 'Friend B must never see User A watch history');
+  await fs.rm(`${PROFILES_DIR}/test_user_a.json`, { force: true });
+  await fs.rm(`${PROFILES_DIR}/test_user_b.json`, { force: true });
 
   console.log(
     `All CineHole God-Speed + VLC + WASM tests passed! (ext: ${state.extensions.length}, nuvio: ${state.nuvioPlugins.length} across ${state.nuvioRepos.length} repos, addons: ${state.addons.length})`,

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,7 @@ export const ROOT_DIR = path.resolve(__dirname, '..');
 export const DATA_DIR = path.join(ROOT_DIR, 'data');
 export const PLUGINS_DIR = path.join(DATA_DIR, 'plugins');
 export const NUVIO_DIR = path.join(DATA_DIR, 'nuvio');
+export const PROFILES_DIR = path.join(DATA_DIR, 'profiles');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 
 export const PREINSTALLED_ADDONS = [
@@ -665,6 +667,7 @@ export async function ensureDataDirs() {
   await fs.mkdir(DATA_DIR, { recursive: true });
   await fs.mkdir(PLUGINS_DIR, { recursive: true });
   await fs.mkdir(NUVIO_DIR, { recursive: true });
+  await fs.mkdir(PROFILES_DIR, { recursive: true });
   for (const { manifest, script } of BUILTIN_PLUGINS) {
     const dir = path.join(PLUGINS_DIR, manifest.packageName);
     await fs.mkdir(dir, { recursive: true });
@@ -705,6 +708,9 @@ export async function loadState() {
         merged.extensions.push(manifest);
       }
     }
+    // Keep personal watch history & bookmarks strictly inside per-user cookie profiles
+    merged.bookmarks = [];
+    merged.history = [];
     return merged;
   } catch {
     await saveState(DEFAULT_STATE);
@@ -762,4 +768,101 @@ export async function writeNuvioScript(scraperId, script) {
 export async function deleteNuvioScript(scraperId) {
   const safe = scraperId.replace(/[^a-zA-Z0-9._-]/g, '_');
   await fs.rm(path.join(NUVIO_DIR, `${safe}.js`), { force: true });
+}
+
+// ── Cookie-Isolated Per-User Watch Profiles (History, Bookmarks & UI Prefs) ─
+
+const userProfileCache = new Map();
+const MAX_PROFILE_CACHE = 200;
+
+export function parseCookieHeader(cookieHeader) {
+  const out = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return out;
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+export function ensureUserProfileId(req, res) {
+  const cookies = parseCookieHeader(req?.headers?.cookie);
+  const existing = String(cookies.cinehole_uid || '').trim();
+  if (/^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+    return existing;
+  }
+  const uid = crypto.randomUUID().replace(/-/g, '');
+  if (res?.setHeader) {
+    res.setHeader(
+      'Set-Cookie',
+      `cinehole_uid=${uid}; Path=/; Max-Age=31536000; SameSite=Lax`,
+    );
+  }
+  return uid;
+}
+
+function getProfilePath(uid) {
+  const safe = String(uid || 'anon').replace(/[^a-zA-Z0-9_-]/g, '');
+  return path.join(PROFILES_DIR, `${safe}.json`);
+}
+
+function cacheProfile(uid, profile) {
+  if (userProfileCache.has(uid)) userProfileCache.delete(uid);
+  else if (userProfileCache.size >= MAX_PROFILE_CACHE) {
+    const oldest = userProfileCache.keys().next().value;
+    if (oldest !== undefined) userProfileCache.delete(oldest);
+  }
+  userProfileCache.set(uid, profile);
+}
+
+export async function loadUserProfile(uid) {
+  if (userProfileCache.has(uid)) {
+    const hit = userProfileCache.get(uid);
+    cacheProfile(uid, hit);
+    return structuredClone(hit);
+  }
+  await fs.mkdir(PROFILES_DIR, { recursive: true });
+  try {
+    const raw = await fs.readFile(getProfilePath(uid), 'utf8');
+    const parsed = JSON.parse(raw);
+    const clean = {
+      bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
+      history: Array.isArray(parsed.history) ? parsed.history : [],
+      settings: parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {},
+    };
+    cacheProfile(uid, clean);
+    return structuredClone(clean);
+  } catch {
+    const fresh = { bookmarks: [], history: [], settings: {} };
+    cacheProfile(uid, fresh);
+    return structuredClone(fresh);
+  }
+}
+
+export async function saveUserProfile(uid, profile) {
+  await fs.mkdir(PROFILES_DIR, { recursive: true });
+  const clean = {
+    bookmarks: Array.isArray(profile.bookmarks) ? profile.bookmarks.slice(0, 120) : [],
+    history: Array.isArray(profile.history) ? profile.history.slice(0, 60) : [],
+    settings: profile.settings && typeof profile.settings === 'object' ? profile.settings : {},
+  };
+  cacheProfile(uid, clean);
+  const p = getProfilePath(uid);
+  const tmp = `${p}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(clean, null, 2), 'utf8');
+  await fs.rename(tmp, p);
+  return clean;
+}
+
+export async function updateUserProfile(uid, updater) {
+  const current = await loadUserProfile(uid);
+  const next = (await updater(current)) || current;
+  return saveUserProfile(uid, next);
 }

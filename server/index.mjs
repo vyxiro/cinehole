@@ -16,6 +16,9 @@ import {
   deletePluginScript,
   writeNuvioScript,
   deleteNuvioScript,
+  ensureUserProfileId,
+  loadUserProfile,
+  updateUserProfile,
 } from './storage.mjs';
 import {
   handleMediaProxy,
@@ -82,10 +85,16 @@ app.get('/api/health', (_, res) => {
   res.json({ ok: true, app: 'CineHole', version: '1.0.0' });
 });
 
-app.get('/api/state', async (_, res) => {
+app.get('/api/state', async (req, res) => {
   try {
-    const state = await loadState();
-    res.json(state);
+    const uid = ensureUserProfileId(req, res);
+    const [globalState, profile] = await Promise.all([loadState(), loadUserProfile(uid)]);
+    res.json({
+      ...globalState,
+      bookmarks: profile.bookmarks,
+      history: profile.history,
+      settings: { ...globalState.settings, ...(profile.settings || {}) },
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -93,19 +102,57 @@ app.get('/api/state', async (_, res) => {
 
 app.put('/api/state', async (req, res) => {
   try {
+    const uid = ensureUserProfileId(req, res);
     const patch = req.body || {};
-    const next = await updateState((cur) => {
-      if (patch.settings) cur.settings = { ...cur.settings, ...patch.settings };
+
+    // Per-user data (history, bookmarks, UI prefs) is strictly isolated by cookie uid
+    const profile = await updateUserProfile(uid, (cur) => {
       if (Array.isArray(patch.bookmarks)) cur.bookmarks = patch.bookmarks;
       if (Array.isArray(patch.history)) cur.history = patch.history;
-      if (Array.isArray(patch.addons)) cur.addons = patch.addons;
-      if (Array.isArray(patch.extensions)) cur.extensions = patch.extensions;
-      if (Array.isArray(patch.repositories)) cur.repositories = patch.repositories;
-      if (Array.isArray(patch.nuvioRepos)) cur.nuvioRepos = patch.nuvioRepos;
-      if (Array.isArray(patch.nuvioPlugins)) cur.nuvioPlugins = patch.nuvioPlugins;
+      if (patch.settings && typeof patch.settings === 'object') {
+        const PERSONAL_KEYS = [
+          'theme',
+          'watchHistoryEnabled',
+          'preferredSubtitleLang',
+          'subtitleFontSize',
+          'subtitleColor',
+          'subtitleBgOpacity',
+          'autoPlayNext',
+          'defaultPlaybackSpeed',
+        ];
+        cur.settings = cur.settings || {};
+        for (const k of PERSONAL_KEYS) {
+          if (patch.settings[k] !== undefined) cur.settings[k] = patch.settings[k];
+        }
+      }
       return cur;
     });
-    res.json(next);
+
+    let globalState = await loadState();
+    const hasGlobalPatch =
+      Array.isArray(patch.addons) ||
+      Array.isArray(patch.extensions) ||
+      Array.isArray(patch.repositories) ||
+      Array.isArray(patch.nuvioRepos) ||
+      Array.isArray(patch.nuvioPlugins);
+
+    if (hasGlobalPatch) {
+      globalState = await updateState((cur) => {
+        if (Array.isArray(patch.addons)) cur.addons = patch.addons;
+        if (Array.isArray(patch.extensions)) cur.extensions = patch.extensions;
+        if (Array.isArray(patch.repositories)) cur.repositories = patch.repositories;
+        if (Array.isArray(patch.nuvioRepos)) cur.nuvioRepos = patch.nuvioRepos;
+        if (Array.isArray(patch.nuvioPlugins)) cur.nuvioPlugins = patch.nuvioPlugins;
+        return cur;
+      });
+    }
+
+    res.json({
+      ...globalState,
+      bookmarks: profile.bookmarks,
+      history: profile.history,
+      settings: { ...globalState.settings, ...(profile.settings || {}) },
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
