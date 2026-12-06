@@ -59,27 +59,62 @@ const SHORT_CODE_LANGS = [
   ['Korean', /[\[\(]\s*ko\s*[\]\)]/i],
 ];
 
+const EMOJI_AUDIO_CODES = [
+  ['English', /\b(?:en|eng|english)\b/i],
+  ['Hindi', /\b(?:hi|hin|hindi)\b/i],
+  ['Tamil', /\b(?:ta|tam|tamil)\b/i],
+  ['Telugu', /\b(?:te|tel|telugu)\b/i],
+  ['Malayalam', /\b(?:ml|mal|malayalam)\b/i],
+  ['Kannada', /\b(?:kn|kan|kannada)\b/i],
+  ['Bengali', /\b(?:bn|ben|bengali|bangla)\b/i],
+  ['Punjabi', /\b(?:pa|pan|pun|punjabi)\b/i],
+  ['Marathi', /\b(?:mr|mar|marathi)\b/i],
+  ['Japanese', /\b(?:ja|jpn|jap|japanese)\b/i],
+  ['Korean', /\b(?:ko|kor|korean)\b/i],
+  ['Spanish', /\b(?:es|spa|esp|spanish|latino|castellano)\b/i],
+  ['French', /\b(?:fr|fre|fra|french|vf|vostfr)\b/i],
+  ['German', /\b(?:de|ger|deu|german|deutsch)\b/i],
+  ['Italian', /\b(?:it|ita|italian)\b/i],
+  ['Portuguese', /\b(?:pt|por|portuguese|dublado)\b/i],
+  ['Arabic', /\b(?:ar|ara|arab|arabic)\b/i],
+  ['Indonesian', /\b(?:id|ind|indo|indonesian)\b/i],
+  ['Turkish', /\b(?:tr|tur|turkish)\b/i],
+  ['Russian', /\b(?:ru|rus|russian)\b/i],
+];
+
 function stripSubtitleMentions(text) {
   return String(text || '')
+    .replace(/💬[^•|\n]*/g, ' ')
     .replace(/\b(?:e-?subs?|hard\s*subs?|soft\s*subs?|subtitles?|subs?)\s*[:\-–=]*\s*[^\n|•\]]*/gi, ' ')
     .replace(/\b(?:no\s+subs?|with\s+subs?)\b/gi, ' ');
 }
 
 export function detectStreamLanguages(stream) {
-  const hay = stripSubtitleMentions(
-    [
-      stream?.audio,
-      stream?.language,
-      stream?.lang,
-      stream?.source,
-      stream?.quality,
-      stream?.description,
-    ]
-      .filter(Boolean)
-      .join(' '),
-  );
+  const rawCombined = [
+    stream?.audio,
+    stream?.language,
+    stream?.lang,
+    stream?.source,
+    stream?.quality,
+    stream?.description,
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   const languages = [];
+
+  // 1. Parse explicit 🔊 emoji audio badge (e.g. "🔊 en", "🔊 hi", "🔊 eng/hin", "🔊 English/Tamil")
+  const speakerMatches = rawCombined.match(/🔊[^•|\n]*/g) || [];
+  for (const seg of speakerMatches) {
+    for (const [label, re] of EMOJI_AUDIO_CODES) {
+      if (re.test(seg) && !languages.includes(label)) {
+        languages.push(label);
+      }
+    }
+  }
+
+  // 2. Scan cleaned header text (with 💬 and subtitle clauses removed)
+  const hay = stripSubtitleMentions(rawCombined).replace(/🔊[^•|\n]*/g, ' ');
   for (const [label, re] of LANG_MATCHERS) {
     if (re.test(hay) && !languages.includes(label)) {
       languages.push(label);
@@ -92,7 +127,7 @@ export function detectStreamLanguages(stream) {
   }
 
   const explicitDual = /\b(dual[\s._-]*audio|multi[\s._-]*audio|dual\s*lang|multi\s*lang|multi\s*dub|hin[\s._+&/-]+eng|eng[\s._+&/-]+hin)\b/i.test(
-    hay,
+    `${speakerMatches.join(' ')} ${hay}`,
   );
   const isDualAudio = explicitDual || languages.length >= 2;
 

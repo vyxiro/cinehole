@@ -691,43 +691,77 @@ const CLIENT_SHORT_CODE_LANGS: Array<[string, RegExp]> = [
   ['Korean', /[\[\(]\s*ko\s*[\]\)]/i],
 ];
 
+const CLIENT_EMOJI_AUDIO_CODES: Array<[string, RegExp]> = [
+  ['English', /\b(?:en|eng|english)\b/i],
+  ['Hindi', /\b(?:hi|hin|hindi)\b/i],
+  ['Tamil', /\b(?:ta|tam|tamil)\b/i],
+  ['Telugu', /\b(?:te|tel|telugu)\b/i],
+  ['Malayalam', /\b(?:ml|mal|malayalam)\b/i],
+  ['Kannada', /\b(?:kn|kan|kannada)\b/i],
+  ['Bengali', /\b(?:bn|ben|bengali|bangla)\b/i],
+  ['Punjabi', /\b(?:pa|pan|pun|punjabi)\b/i],
+  ['Marathi', /\b(?:mr|mar|marathi)\b/i],
+  ['Japanese', /\b(?:ja|jpn|jap|japanese)\b/i],
+  ['Korean', /\b(?:ko|kor|korean)\b/i],
+  ['Spanish', /\b(?:es|spa|esp|spanish|latino|castellano)\b/i],
+  ['French', /\b(?:fr|fre|fra|french|vf|vostfr)\b/i],
+  ['German', /\b(?:de|ger|deu|german|deutsch)\b/i],
+  ['Italian', /\b(?:it|ita|italian)\b/i],
+  ['Portuguese', /\b(?:pt|por|portuguese|dublado)\b/i],
+  ['Arabic', /\b(?:ar|ara|arab|arabic)\b/i],
+  ['Indonesian', /\b(?:id|ind|indo|indonesian)\b/i],
+  ['Turkish', /\b(?:tr|tur|turkish)\b/i],
+  ['Russian', /\b(?:ru|rus|russian)\b/i],
+];
+
 function stripSubMentions(text: string): string {
   return text
+    .replace(/💬[^•|\n]*/g, ' ')
     .replace(/\b(?:e-?subs?|hard\s*subs?|soft\s*subs?|subtitles?|subs?)\s*[:\-–=]*\s*[^\n|•\]]*/gi, ' ')
     .replace(/\b(?:no\s+subs?|with\s+subs?)\b/gi, ' ');
 }
 
 export function enrichStreamLanguages(stream: StreamSource, _titleHint?: string): StreamSource {
   const rec = stream as unknown as Record<string, unknown>;
-  const hay = stripSubMentions(
-    [
-      rec.audio,
-      rec.language,
-      rec.lang,
-      stream.source,
-      stream.quality,
-      stream.description,
-    ]
-      .filter(Boolean)
-      .join(' '),
-  );
+  const rawCombined = [
+    rec.audio,
+    rec.language,
+    rec.lang,
+    stream.source,
+    stream.quality,
+    stream.description,
+  ]
+    .filter(Boolean)
+    .join(' ');
 
-  const found = new Set<string>(Array.isArray(stream.languages) ? stream.languages : []);
+  const speakerMatches = rawCombined.match(/🔊[^•|\n]*/g) || [];
+  const hay = stripSubMentions(rawCombined).replace(/🔊[^•|\n]*/g, ' ');
+
+  // Always recompute cleanly from cleaned metadata (never keep polluted subtitle matches)
+  const found = new Set<string>();
+  for (const seg of speakerMatches) {
+    for (const [label, re] of CLIENT_EMOJI_AUDIO_CODES) {
+      if (re.test(seg)) found.add(label);
+    }
+  }
   for (const [label, re] of CLIENT_LANG_MATCHERS) {
     if (re.test(hay)) found.add(label);
   }
   for (const [label, re] of CLIENT_SHORT_CODE_LANGS) {
     if (re.test(hay)) found.add(label);
   }
+  if (found.size === 0 && Array.isArray(stream.languages)) {
+    for (const l of stream.languages) found.add(l);
+  }
   const explicitDual =
     /\b(dual[\s._-]*audio|multi[\s._-]*audio|dual\s*lang|multi\s*lang|multi\s*dub|hin[\s._+&/-]+eng|eng[\s._+&/-]+hin)\b/i.test(
-      hay,
+      `${speakerMatches.join(' ')} ${hay}`,
     );
   const languages = Array.from(found);
   return {
     ...stream,
     languages,
-    isDualAudio: Boolean(stream.isDualAudio || explicitDual || languages.length >= 2),
+    isDualAudio: Boolean(explicitDual || languages.length >= 2),
   };
 }
 

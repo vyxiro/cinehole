@@ -192,6 +192,8 @@ export function PlayerPage() {
         ? state.settings.preferredAudioLang
         : ''),
   );
+  const selectedPreferredLangRef = useRef(selectedPreferredLang);
+  selectedPreferredLangRef.current = selectedPreferredLang;
   const manualAudioOverrideRef = useRef(false);
   const [codecSummary, setCodecSummary] = useState<{ video?: string; audio?: string; res?: string }>({});
   const [showStats, setShowStats] = useState(false);
@@ -265,6 +267,109 @@ export function PlayerPage() {
     setRemuxTrigger(null);
     setActiveStream(nextStream);
     if (osdMsg) showOsd(osdMsg);
+  };
+
+  const switchHlsAudioImmediately = (idx: number, label: string) => {
+    manualAudioOverrideRef.current = true;
+    if (hlsRef.current) {
+      hlsRef.current.audioTrack = idx;
+      setActiveHlsAudioIndex(idx);
+      const v = videoRef.current;
+      if (v && v.readyState >= 2 && v.currentTime > 0.3) {
+        // Flush any pre-buffered audio frames cleanly so the newly selected track plays right away
+        const t = v.currentTime;
+        window.setTimeout(() => {
+          if (videoRef.current) videoRef.current.currentTime = Math.max(0, t - 0.02);
+        }, 90);
+      }
+      showOsd(`Audio: ${label}`);
+      return;
+    }
+    if (videoRef.current) {
+      const nativeTracks = (videoRef.current as unknown as {
+        audioTracks?: ArrayLike<{ enabled: boolean }>;
+      }).audioTracks;
+      if (nativeTracks) {
+        for (let i = 0; i < nativeTracks.length; i++) {
+          nativeTracks[i].enabled = i === idx;
+        }
+      }
+      setActiveHlsAudioIndex(idx);
+      showOsd(`Audio: ${label}`);
+    }
+  };
+
+  const applyLanguageSelection = async (lang: string, persistDefault = false) => {
+    const clean = lang === 'Original' ? '' : lang;
+    setSelectedPreferredLang(clean);
+    selectedPreferredLangRef.current = clean;
+    if (persistDefault) {
+      void updateSettings({ preferredAudioLang: lang || 'Original' });
+    }
+    if (!clean) {
+      showOsd('Default Audio: Original');
+      return;
+    }
+
+    // 1. Embedded HLS track match
+    if (hlsAudioTracks.length > 1) {
+      const match = findMatchingAudioTrack(hlsAudioTracks, clean);
+      if (match) {
+        switchHlsAudioImmediately(match.index, match.title || clean);
+        setDrawer('none');
+        return;
+      }
+    }
+
+    // 2. Embedded container audio tracks match (MP4/MKV)
+    if (audioTracks.length > 1) {
+      const match = findMatchingAudioTrack(audioTracks, clean);
+      if (match) {
+        manualAudioOverrideRef.current = true;
+        if (match.index !== activeAudioIndex || engineMode !== 'remux') {
+          setActiveAudioIndex(match.index);
+          setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
+        }
+        showOsd(`Audio: ${match.title || clean}`);
+        setDrawer('none');
+        return;
+      }
+    }
+
+    // 3. Switch to an alternate-language stream mirror if active stream doesn't carry that language
+    const pureMirror = allStreams.find(
+      (s) => !s.isDualAudio && s.languages?.includes(clean) && !failedUrlsRef.current.has(s.url),
+    );
+    const anyMirror = allStreams.find((s) => s.languages?.includes(clean) && !failedUrlsRef.current.has(s.url));
+    const bestMirror = pureMirror || anyMirror;
+    if (bestMirror && activeStream && bestMirror.url !== activeStream.url) {
+      manualAudioOverrideRef.current = false;
+      switchToStream(bestMirror, `Audio: ${clean}`);
+      setDrawer('none');
+      return;
+    }
+
+    // 4. Probe current direct stream on demand if ffprobe tracks weren't scanned yet
+    if (activeStream && audioTracks.length === 0) {
+      try {
+        const probe = await vlcApi.inspect(activeStream.rawUrl || activeStream.url, activeStream.headers || null);
+        const tracks = probe.audioTracks || [];
+        if (tracks.length > 0) setAudioTracks(tracks);
+        const matched = findMatchingAudioTrack(tracks, clean);
+        if (matched && tracks.length > 1) {
+          manualAudioOverrideRef.current = true;
+          setActiveAudioIndex(matched.index);
+          setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
+          showOsd(`Audio: ${matched.title || clean}`);
+          setDrawer('none');
+          return;
+        }
+      } catch {
+        // ignore probe error
+      }
+    }
+
+    showOsd(persistDefault ? `Default Audio: ${lang}` : `${clean} not in this source`);
   };
 
   const showOsd = (msg: string) => {
@@ -467,8 +572,9 @@ export function PlayerPage() {
               });
             }
             setHlsAudioTracks(list);
-            if (!manualAudioOverrideRef.current && selectedPreferredLang && list.length > 1) {
-              const match = findMatchingAudioTrack(list, selectedPreferredLang);
+            const prefLang = selectedPreferredLangRef.current;
+            if (!manualAudioOverrideRef.current && prefLang && list.length > 1) {
+              const match = findMatchingAudioTrack(list, prefLang);
               if (match) {
                 for (let i = 0; i < nativeTracks.length; i++) {
                   nativeTracks[i].enabled = i === match.index;
@@ -509,11 +615,11 @@ export function PlayerPage() {
           lang: t.lang || 'und',
         }));
         setHlsAudioTracks(list);
-        if (!manualAudioOverrideRef.current && selectedPreferredLang && list.length > 1) {
-          const match = findMatchingAudioTrack(list, selectedPreferredLang);
+        const prefLang = selectedPreferredLangRef.current;
+        if (!manualAudioOverrideRef.current && prefLang && list.length > 1) {
+          const match = findMatchingAudioTrack(list, prefLang);
           if (match && hls.audioTrack !== match.index) {
             hls.audioTrack = match.index;
-            hls.startLoad();
             setActiveHlsAudioIndex(match.index);
             return;
           }
@@ -581,8 +687,9 @@ export function PlayerPage() {
           if (res.durationSec > 0) setDuration(res.durationSec);
           if (res.audioTracks?.length) {
             setAudioTracks(res.audioTracks);
-            if (!manualAudioOverrideRef.current && selectedPreferredLang && res.audioTracks.length > 1) {
-              const matchedTrack = findMatchingAudioTrack(res.audioTracks, selectedPreferredLang);
+            const prefLang = selectedPreferredLangRef.current;
+            if (!manualAudioOverrideRef.current && prefLang && res.audioTracks.length > 1) {
+              const matchedTrack = findMatchingAudioTrack(res.audioTracks, prefLang);
               if (matchedTrack && matchedTrack.index !== activeAudioIndex) {
                 setActiveAudioIndex(matchedTrack.index);
                 setRemuxTrigger({
@@ -676,8 +783,9 @@ export function PlayerPage() {
             if (cancelled) return;
             if (probe.audioTracks?.length) {
               setAudioTracks(probe.audioTracks);
-              if (!manualAudioOverrideRef.current && selectedPreferredLang && probe.audioTracks.length > 1) {
-                const matchedTrack = findMatchingAudioTrack(probe.audioTracks, selectedPreferredLang);
+              const prefLang = selectedPreferredLangRef.current;
+              if (!manualAudioOverrideRef.current && prefLang && probe.audioTracks.length > 1) {
+                const matchedTrack = findMatchingAudioTrack(probe.audioTracks, prefLang);
                 if (matchedTrack && matchedTrack.index !== activeAudioIndex) {
                   setActiveAudioIndex(matchedTrack.index);
                   setRemuxTrigger({
@@ -685,7 +793,7 @@ export function PlayerPage() {
                     forceTranscode: false,
                     nonce: Date.now(),
                   });
-                  showOsd(`Audio: ${selectedPreferredLang}`);
+                  showOsd(`Audio: ${prefLang}`);
                   return;
                 }
               }
@@ -1625,23 +1733,7 @@ export function PlayerPage() {
                         className={`pill-btn${activeHlsAudioIndex === tr.index ? ' primary' : ''}`}
                         style={{ borderRadius: 12, justifyContent: 'space-between' }}
                         onClick={() => {
-                          manualAudioOverrideRef.current = true;
-                          if (hlsRef.current) {
-                            hlsRef.current.audioTrack = tr.index;
-                            hlsRef.current.startLoad();
-                            setActiveHlsAudioIndex(tr.index);
-                          } else if (videoRef.current) {
-                            const nativeTracks = (videoRef.current as unknown as {
-                              audioTracks?: ArrayLike<{ enabled: boolean }>;
-                            }).audioTracks;
-                            if (nativeTracks) {
-                              for (let i = 0; i < nativeTracks.length; i++) {
-                                nativeTracks[i].enabled = i === tr.index;
-                              }
-                            }
-                            setActiveHlsAudioIndex(tr.index);
-                          }
-                          showOsd(`Audio: ${tr.title}`);
+                          switchHlsAudioImmediately(tr.index, tr.title);
                           setDrawer('none');
                         }}
                       >
@@ -1745,33 +1837,7 @@ export function PlayerPage() {
                           className={`pill-btn${activePref ? ' primary' : ''}`}
                           style={{ padding: '5px 11px', fontSize: 12 }}
                           onClick={() => {
-                            const nextLang = langOpt === 'Original' ? '' : langOpt;
-                            manualAudioOverrideRef.current = false;
-                            setSelectedPreferredLang(nextLang);
-                            void updateSettings({ preferredAudioLang: langOpt });
-                            // Immediately apply to active video if matching embedded track exists
-                            if (nextLang && hlsAudioTracks.length > 1) {
-                              const match = findMatchingAudioTrack(hlsAudioTracks, nextLang);
-                              if (match && hlsRef.current) {
-                                hlsRef.current.audioTrack = match.index;
-                                hlsRef.current.startLoad();
-                                setActiveHlsAudioIndex(match.index);
-                                showOsd(`Default Audio: ${langOpt}`);
-                                setDrawer('none');
-                                return;
-                              }
-                            }
-                            if (nextLang && audioTracks.length > 1) {
-                              const match = findMatchingAudioTrack(audioTracks, nextLang);
-                              if (match && match.index !== activeAudioIndex) {
-                                setActiveAudioIndex(match.index);
-                                setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
-                                showOsd(`Default Audio: ${langOpt}`);
-                                setDrawer('none');
-                                return;
-                              }
-                            }
-                            showOsd(`Default Audio: ${langOpt}`);
+                            void applyLanguageSelection(langOpt, true);
                           }}
                         >
                           {langOpt}
