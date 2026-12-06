@@ -26,26 +26,26 @@ const probePool = new Agent({
 });
 
 const LANG_MATCHERS = [
-  ['English', /\b(english|eng)\b/i],
-  ['Hindi', /\b(hindi|hin)\b/i],
-  ['Tamil', /\b(tamil|tam)\b/i],
-  ['Telugu', /\b(telugu|tel)\b/i],
-  ['Malayalam', /\b(malayalam|mal)\b/i],
-  ['Kannada', /\b(kannada|kan)\b/i],
-  ['Bengali', /\b(bengali|ben)\b/i],
-  ['Punjabi', /\b(punjabi|pun)\b/i],
-  ['Marathi', /\b(marathi|mar)\b/i],
-  ['Japanese', /\b(japanese|jap|jpn)\b/i],
-  ['Korean', /\b(korean|kor)\b/i],
-  ['Spanish', /\b(spanish|esp|latino|castellano)\b/i],
-  ['French', /\b(french|fre|vf|vostfr)\b/i],
-  ['German', /\b(german|ger|deutsch)\b/i],
-  ['Italian', /\b(italian|ita)\b/i],
-  ['Portuguese', /\b(portuguese|por|dublado)\b/i],
-  ['Arabic', /\b(arabic|arab|ara)\b/i],
-  ['Indonesian', /\b(indonesian|indo|sub[\s._-]*indo)\b/i],
-  ['Turkish', /\b(turkish|tur)\b/i],
-  ['Russian', /\b(russian|rus)\b/i],
+  ['English', /(?:\benglish\b|[\[\(\s|/+_-]eng(?=$|[\s\])|/+_-]))/i],
+  ['Hindi', /(?:\bhindi\b|[\[\(\s|/+_-]hin(?=$|[\s\])|/+_-]))/i],
+  ['Tamil', /(?:\btamil\b|[\[\(\s|/+_-]tam(?=$|[\s\])|/+_-]))/i],
+  ['Telugu', /(?:\btelugu\b|[\[\(\s|/+_-]tel(?=$|[\s\])|/+_-]))/i],
+  ['Malayalam', /(?:\bmalayalam\b|[\[\(]\s*mal\s*[\]\)])/i],
+  ['Kannada', /(?:\bkannada\b|[\[\(\s|/+_-]kan(?=$|[\s\])|/+_-]))/i],
+  ['Bengali', /(?:\bbengali\b|\bbangla\b|[\[\(]\s*ben\s*[\]\)])/i],
+  ['Punjabi', /(?:\bpunjabi\b|[\[\(]\s*(?:pun|pan)\s*[\]\)])/i],
+  ['Marathi', /(?:\bmarathi\b|[\[\(]\s*mar\s*[\]\)])/i],
+  ['Japanese', /(?:\bjapanese\b|[\[\(\s|/+_-](?:jpn|jap)(?=$|[\s\])|/+_-]))/i],
+  ['Korean', /(?:\bkorean\b|[\[\(\s|/+_-]kor(?=$|[\s\])|/+_-]))/i],
+  ['Spanish', /(?:\bspanish\b|\blatino\b|\bcastellano\b|[\[\(]\s*(?:esp|spa)\s*[\]\)])/i],
+  ['French', /(?:\bfrench\b|\bvostfr\b|[\[\(]\s*(?:fre|fra|vf)\s*[\]\)])/i],
+  ['German', /(?:\bgerman\b|\bdeutsch\b|[\[\(]\s*(?:ger|deu)\s*[\]\)])/i],
+  ['Italian', /(?:\bitalian\b|[\[\(]\s*ita\s*[\]\)])/i],
+  ['Portuguese', /(?:\bportuguese\b|\bdublado\b|[\[\(]\s*por\s*[\]\)])/i],
+  ['Arabic', /(?:\barabic\b|[\[\(]\s*ara\s*[\]\)])/i],
+  ['Indonesian', /\b(?:indonesian|sub[\s._-]*indo)\b/i],
+  ['Turkish', /(?:\bturkish\b|[\[\(]\s*tur\s*[\]\)])/i],
+  ['Russian', /(?:\brussian\b|[\[\(]\s*rus\s*[\]\)])/i],
 ];
 
 const SHORT_CODE_LANGS = [
@@ -59,20 +59,25 @@ const SHORT_CODE_LANGS = [
   ['Korean', /[\[\(]\s*ko\s*[\]\)]/i],
 ];
 
+function stripSubtitleMentions(text) {
+  return String(text || '')
+    .replace(/\b(?:e-?subs?|hard\s*subs?|soft\s*subs?|subtitles?|subs?)\s*[:\-–=]*\s*[^\n|•\]]*/gi, ' ')
+    .replace(/\b(?:no\s+subs?|with\s+subs?)\b/gi, ' ');
+}
+
 export function detectStreamLanguages(stream) {
-  const hay = [
-    stream?.source,
-    stream?.quality,
-    stream?.description,
-    stream?.provider,
-    stream?.language,
-    stream?.lang,
-    stream?.audio,
-    stream?.rawUrl,
-    stream?.url,
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const hay = stripSubtitleMentions(
+    [
+      stream?.audio,
+      stream?.language,
+      stream?.lang,
+      stream?.source,
+      stream?.quality,
+      stream?.description,
+    ]
+      .filter(Boolean)
+      .join(' '),
+  );
 
   const languages = [];
   for (const [label, re] of LANG_MATCHERS) {

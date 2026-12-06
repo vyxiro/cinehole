@@ -95,6 +95,15 @@ async function run() {
   assert.equal(dualLang.isDualAudio, true, 'Should detect Dual Audio');
   assert.ok(dualLang.languages.includes('Hindi') && dualLang.languages.includes('English'), 'Should extract Hindi & English');
 
+  // Verify subtitle notes & random URL words do NOT leak fake audio languages
+  const subOnly = detectStreamLanguages({
+    source: 'Fast Mirror 1080p',
+    description: 'WEB-DL · Subtitles: English, French, Spanish, German · Mar 2024',
+    rawUrl: 'https://cdn.example.com/ben-hur-french-sub-en.mkv',
+  });
+  assert.equal(subOnly.languages.length, 0, 'Subtitle notes & URL slugs must not produce fake audio languages');
+  assert.equal(subOnly.isDualAudio, false, 'Single unlabelled stream must not claim Dual Audio');
+
   // Verify Poster Proxy SSRF block + SVG fallback status 200 (zero 404 console spam)
   let ssrfCode = 0;
   await handlePosterProxy(

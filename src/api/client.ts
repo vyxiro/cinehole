@@ -55,7 +55,7 @@ export function normalizeExtensionItem(
           : 'movie';
   const url = String(raw.url || '');
   const title = String(raw.title || 'Untitled');
-  const episodes = Array.isArray(raw.episodes)
+  const rawEpisodes = Array.isArray(raw.episodes)
     ? (raw.episodes as Array<Record<string, unknown>>).map(
         (ep): Episode => ({
           name: String(ep.name || `Episode ${ep.episode || ''}`),
@@ -72,6 +72,27 @@ export function normalizeExtensionItem(
       )
     : undefined;
 
+  let resolvedType: MediaType = type;
+  let episodes: Episode[] | undefined = rawEpisodes;
+  const unwrappedStreams: StreamSource[] = Array.isArray(raw.streams)
+    ? (raw.streams as StreamSource[]).map((s) => ({ ...s, provider: packageName }))
+    : [];
+  let streamTargetUrl: string | undefined;
+
+  if (resolvedType === 'movie' && rawEpisodes && rawEpisodes.length > 0) {
+    const looksNumberedSeries =
+      rawEpisodes.length > 1 && rawEpisodes.some((e) => (e.episode || 0) > 1 || (e.season || 0) > 1);
+    if (looksNumberedSeries) {
+      resolvedType = 'series';
+    } else {
+      for (const ep of rawEpisodes) {
+        if (ep.streams?.length) unwrappedStreams.push(...ep.streams);
+      }
+      streamTargetUrl = rawEpisodes[0]?.url || undefined;
+      episodes = undefined;
+    }
+  }
+
   return {
     id: `ext:${packageName}:${encodeURIComponent(url || title)}`,
     title,
@@ -80,7 +101,7 @@ export function normalizeExtensionItem(
     bannerUrl: raw.bannerUrl ? String(raw.bannerUrl) : undefined,
     logoUrl: raw.logoUrl ? String(raw.logoUrl) : undefined,
     description: raw.description ? String(raw.description) : undefined,
-    type,
+    type: resolvedType,
     year: raw.year ? Number(raw.year) : undefined,
     score: raw.score ? Number(raw.score) : undefined,
     duration: raw.duration ? Number(raw.duration) : undefined,
@@ -95,9 +116,8 @@ export function normalizeExtensionItem(
           normalizeExtensionItem(r, packageName),
         )
       : undefined,
-    streams: Array.isArray(raw.streams)
-      ? (raw.streams as StreamSource[]).map((s) => ({ ...s, provider: packageName }))
-      : undefined,
+    streams: unwrappedStreams.length > 0 ? unwrappedStreams : undefined,
+    streamTargetUrl,
     headers: (raw.headers as Record<string, string>) || undefined,
     sourceOrigin: 'extension',
     extensionPackage: packageName,
@@ -113,7 +133,7 @@ export function normalizeStremioMeta(
   const type: MediaType = rawType === 'series' ? 'series' : 'movie';
   const releaseStr = String(raw.releaseInfo || raw.year || '');
   const yearMatch = releaseStr.match(/\b(19|20)\d{2}\b/);
-  const videos = Array.isArray(raw.videos) ? (raw.videos as Array<Record<string, unknown>>) : [];
+  const videos = type !== 'movie' && Array.isArray(raw.videos) ? (raw.videos as Array<Record<string, unknown>>) : [];
   const episodes: Episode[] | undefined = videos.length
     ? videos.map((v, idx) => ({
         name: String(v.title || v.name || `Episode ${v.episode ?? idx + 1}`),
@@ -638,57 +658,70 @@ export const vlcApi = {
 };
 
 const CLIENT_LANG_MATCHERS: Array<[string, RegExp]> = [
-  ['English', /\b(english|eng)\b/i],
-  ['Hindi', /\b(hindi|hin)\b/i],
-  ['Tamil', /\b(tamil|tam)\b/i],
-  ['Telugu', /\b(telugu|tel)\b/i],
-  ['Malayalam', /\b(malayalam|mal)\b/i],
-  ['Kannada', /\b(kannada|kan)\b/i],
-  ['Bengali', /\b(bengali|ben)\b/i],
-  ['Punjabi', /\b(punjabi|pun)\b/i],
-  ['Marathi', /\b(marathi|mar)\b/i],
-  ['Japanese', /\b(japanese|jap|jpn)\b/i],
-  ['Korean', /\b(korean|kor)\b/i],
-  ['Spanish', /\b(spanish|esp|latino|castellano)\b/i],
-  ['French', /\b(french|fre|vf|vostfr)\b/i],
-  ['German', /\b(german|ger|deutsch)\b/i],
-  ['Italian', /\b(italian|ita)\b/i],
-  ['Portuguese', /\b(portuguese|por|dublado)\b/i],
-  ['Arabic', /\b(arabic|arab|ara)\b/i],
-  ['Indonesian', /\b(indonesian|indo|sub[\s._-]*indo)\b/i],
-  ['Turkish', /\b(turkish|tur)\b/i],
-  ['Russian', /\b(russian|rus)\b/i],
+  ['English', /(?:\benglish\b|[\[\(\s|/+_-]eng(?=$|[\s\])|/+_-]))/i],
+  ['Hindi', /(?:\bhindi\b|[\[\(\s|/+_-]hin(?=$|[\s\])|/+_-]))/i],
+  ['Tamil', /(?:\btamil\b|[\[\(\s|/+_-]tam(?=$|[\s\])|/+_-]))/i],
+  ['Telugu', /(?:\btelugu\b|[\[\(\s|/+_-]tel(?=$|[\s\])|/+_-]))/i],
+  ['Malayalam', /(?:\bmalayalam\b|[\[\(]\s*mal\s*[\]\)])/i],
+  ['Kannada', /(?:\bkannada\b|[\[\(\s|/+_-]kan(?=$|[\s\])|/+_-]))/i],
+  ['Bengali', /(?:\bbengali\b|\bbangla\b|[\[\(]\s*ben\s*[\]\)])/i],
+  ['Punjabi', /(?:\bpunjabi\b|[\[\(]\s*(?:pun|pan)\s*[\]\)])/i],
+  ['Marathi', /(?:\bmarathi\b|[\[\(]\s*mar\s*[\]\)])/i],
+  ['Japanese', /(?:\bjapanese\b|[\[\(\s|/+_-](?:jpn|jap)(?=$|[\s\])|/+_-]))/i],
+  ['Korean', /(?:\bkorean\b|[\[\(\s|/+_-]kor(?=$|[\s\])|/+_-]))/i],
+  ['Spanish', /(?:\bspanish\b|\blatino\b|\bcastellano\b|[\[\(]\s*(?:esp|spa)\s*[\]\)])/i],
+  ['French', /(?:\bfrench\b|\bvostfr\b|[\[\(]\s*(?:fre|fra|vf)\s*[\]\)])/i],
+  ['German', /(?:\bgerman\b|\bdeutsch\b|[\[\(]\s*(?:ger|deu)\s*[\]\)])/i],
+  ['Italian', /(?:\bitalian\b|[\[\(]\s*ita\s*[\]\)])/i],
+  ['Portuguese', /(?:\bportuguese\b|\bdublado\b|[\[\(]\s*por\s*[\]\)])/i],
+  ['Arabic', /(?:\barabic\b|[\[\(]\s*ara\s*[\]\)])/i],
+  ['Indonesian', /\b(?:indonesian|sub[\s._-]*indo)\b/i],
+  ['Turkish', /(?:\bturkish\b|[\[\(]\s*tur\s*[\]\)])/i],
+  ['Russian', /(?:\brussian\b|[\[\(]\s*rus\s*[\]\)])/i],
 ];
 
-export function enrichStreamLanguages(stream: StreamSource, titleHint?: string): StreamSource {
+const CLIENT_SHORT_CODE_LANGS: Array<[string, RegExp]> = [
+  ['English', /[\[\(]\s*en\s*[\]\)]/i],
+  ['Hindi', /[\[\(]\s*hi\s*[\]\)]/i],
+  ['Tamil', /[\[\(]\s*ta\s*[\]\)]/i],
+  ['Telugu', /[\[\(]\s*te\s*[\]\)]/i],
+  ['Malayalam', /[\[\(]\s*ml\s*[\]\)]/i],
+  ['Kannada', /[\[\(]\s*kn\s*[\]\)]/i],
+  ['Japanese', /[\[\(]\s*ja\s*[\]\)]/i],
+  ['Korean', /[\[\(]\s*ko\s*[\]\)]/i],
+];
+
+function stripSubMentions(text: string): string {
+  return text
+    .replace(/\b(?:e-?subs?|hard\s*subs?|soft\s*subs?|subtitles?|subs?)\s*[:\-–=]*\s*[^\n|•\]]*/gi, ' ')
+    .replace(/\b(?:no\s+subs?|with\s+subs?)\b/gi, ' ');
+}
+
+export function enrichStreamLanguages(stream: StreamSource, _titleHint?: string): StreamSource {
   const rec = stream as unknown as Record<string, unknown>;
-  const hay = [
-    stream.source,
-    stream.quality,
-    stream.description,
-    stream.provider,
-    rec.language,
-    rec.lang,
-    rec.audio,
-    stream.rawUrl,
-    stream.url,
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const hay = stripSubMentions(
+    [
+      rec.audio,
+      rec.language,
+      rec.lang,
+      stream.source,
+      stream.quality,
+      stream.description,
+    ]
+      .filter(Boolean)
+      .join(' '),
+  );
 
   const found = new Set<string>(Array.isArray(stream.languages) ? stream.languages : []);
   for (const [label, re] of CLIENT_LANG_MATCHERS) {
     if (re.test(hay)) found.add(label);
   }
-  // If direct extension stream gave generic source like "NM Hub - 1080p", check media title hint like "Dhindora [Hindi]"
-  if (found.size === 0 && titleHint) {
-    for (const [label, re] of CLIENT_LANG_MATCHERS) {
-      if (re.test(titleHint)) found.add(label);
-    }
+  for (const [label, re] of CLIENT_SHORT_CODE_LANGS) {
+    if (re.test(hay)) found.add(label);
   }
   const explicitDual =
     /\b(dual[\s._-]*audio|multi[\s._-]*audio|dual\s*lang|multi\s*lang|multi\s*dub|hin[\s._+&/-]+eng|eng[\s._+&/-]+hin)\b/i.test(
-      `${hay} ${titleHint || ''}`,
+      hay,
     );
   const languages = Array.from(found);
   return {

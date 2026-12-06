@@ -222,8 +222,19 @@ export function PlayerPage() {
         map.set(l, pickBetter(map.get(l), s, l));
       }
     }
-    return Array.from(map.entries()).map(([lang, bestStream]) => ({ lang, bestStream }));
-  }, [allStreams]);
+    const entries = Array.from(map.entries()).map(([lang, bestStream]) => ({ lang, bestStream }));
+    const specificCount = entries.filter((e) => e.lang !== 'Dual Audio').length;
+    const hasDistinctMirror = activeStream ? entries.some((e) => e.bestStream.url !== activeStream.url) : false;
+    const hasEmbeddedMulti = hlsAudioTracks.length > 1 || audioTracks.length > 1;
+    // Never show fake language options when the probed stream only has 1 track and no distinct language mirrors exist
+    if (audioTracks.length === 1 && !hasEmbeddedMulti && !hasDistinctMirror) {
+      return [];
+    }
+    if (!hasEmbeddedMulti && !hasDistinctMirror && specificCount < 2) {
+      return [];
+    }
+    return entries;
+  }, [allStreams, activeStream, hlsAudioTracks.length, audioTracks.length]);
 
   const activeAudioDisplay = useMemo(() => {
     if (hlsAudioTracks.length > 1) {
@@ -232,15 +243,14 @@ export function PlayerPage() {
     if (audioTracks.length > 1) {
       return audioTracks.find((t) => t.index === activeAudioIndex)?.title || `Audio (${audioTracks.length})`;
     }
-    if (selectedPreferredLang && selectedPreferredLang !== 'all') return selectedPreferredLang;
-    if (activeStreamEnriched?.languages?.length) {
-      return activeStreamEnriched.isDualAudio
-        ? `${activeStreamEnriched.languages[0]} +`
-        : activeStreamEnriched.languages[0];
+    if (selectedPreferredLang && selectedPreferredLang !== 'all' && languageOptions.length > 0) {
+      return selectedPreferredLang;
     }
-    if (activeStreamEnriched?.isDualAudio) return 'Dual Audio';
+    if (activeStreamEnriched?.languages?.length === 1 && !activeStreamEnriched.isDualAudio) {
+      return activeStreamEnriched.languages[0];
+    }
     return 'Language';
-  }, [hlsAudioTracks, activeHlsAudioIndex, audioTracks, activeAudioIndex, selectedPreferredLang, activeStreamEnriched]);
+  }, [hlsAudioTracks, activeHlsAudioIndex, audioTracks, activeAudioIndex, selectedPreferredLang, languageOptions.length, activeStreamEnriched]);
 
   const switchToStream = (nextStream: StreamSource, osdMsg?: string) => {
     const cur = Math.floor(currentTime);
@@ -624,12 +634,27 @@ export function PlayerPage() {
           // Proceed with Direct Parallel Range playback
         }
       } else {
-        // Non-blocking ffprobe check on direct MP4 streams so Dual-Audio tracks still appear in the Audio menu!
+        // Non-blocking ffprobe check on direct MP4 streams so Dual-Audio tracks appear AND match preferred language!
         void vlcApi
           .inspect(rawOrProxy, activeStream.headers)
           .then((probe) => {
             if (cancelled) return;
-            if (probe.audioTracks?.length) setAudioTracks(probe.audioTracks);
+            if (probe.audioTracks?.length) {
+              setAudioTracks(probe.audioTracks);
+              if (!manualAudioOverrideRef.current && selectedPreferredLang && probe.audioTracks.length > 1) {
+                const matchedTrack = findMatchingAudioTrack(probe.audioTracks, selectedPreferredLang);
+                if (matchedTrack && matchedTrack.index !== activeAudioIndex) {
+                  setActiveAudioIndex(matchedTrack.index);
+                  setRemuxTrigger({
+                    startSec: Math.floor(videoRef.current?.currentTime || desiredResume || 0),
+                    forceTranscode: false,
+                    nonce: Date.now(),
+                  });
+                  showOsd(`Audio: ${selectedPreferredLang}`);
+                  return;
+                }
+              }
+            }
             if (probe.videoCodec || probe.audioCodec) {
               setCodecSummary((prev) => ({
                 video: prev.video || probe.videoCodec,
@@ -1597,36 +1622,40 @@ export function PlayerPage() {
                                 return;
                               }
 
-                              // If user picked a specific language inside a Dual Audio stream without scanned tracks yet, inspect tracks right away!
-                              if (lang !== 'Dual Audio' && (activeStreamEnriched?.isDualAudio || audioTracks.length === 0)) {
-                                showOsd(`Checking ${lang} audio track...`);
-                                try {
-                                  const inspected = await vlcApi.inspect(
-                                    activeStream.rawUrl || activeStream.url,
-                                    activeStream.headers || null,
-                                  );
-                                  const tracks = inspected.audioTracks || [];
-                                  if (tracks.length > 0) setAudioTracks(tracks);
-                                  const matched = findMatchingAudioTrack(tracks, lang);
-                                  if (matched && tracks.length > 1) {
-                                    setActiveAudioIndex(matched.index);
-                                    setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
-                                    showOsd(`Audio: ${lang}`);
-                                    setDrawer('none');
-                                    return;
+                                // If user picked a specific language inside a Dual Audio stream without scanned tracks yet, inspect tracks right away!
+                                if (lang !== 'Dual Audio' && (activeStreamEnriched?.isDualAudio || audioTracks.length === 0)) {
+                                  showOsd(`Checking ${lang} audio track...`);
+                                  try {
+                                    const inspected = await vlcApi.inspect(
+                                      activeStream.rawUrl || activeStream.url,
+                                      activeStream.headers || null,
+                                    );
+                                    const tracks = inspected.audioTracks || [];
+                                    if (tracks.length > 0) setAudioTracks(tracks);
+                                    const matched = findMatchingAudioTrack(tracks, lang);
+                                    if (matched && tracks.length > 1) {
+                                      setActiveAudioIndex(matched.index);
+                                      setRemuxTrigger({ startSec: Math.floor(currentTime), forceTranscode: false, nonce: Date.now() });
+                                      showOsd(`Audio: ${lang}`);
+                                      setDrawer('none');
+                                      return;
+                                    }
+                                    if (tracks.length > 1) {
+                                      showOsd('Select audio track below');
+                                      return;
+                                    }
+                                    if (tracks.length === 1) {
+                                      showOsd('Only 1 audio track in this file');
+                                      return;
+                                    }
+                                  } catch {
+                                    // fall through to status OSD
                                   }
-                                  if (tracks.length > 1) {
-                                    showOsd('Select audio track below');
-                                    return;
-                                  }
-                                } catch {
-                                  // fall through to status OSD
                                 }
-                              }
 
-                              showOsd(`Playing: ${lang}`);
-                              setDrawer('none');
-                            }}
+                                showOsd(audioTracks.length === 1 ? 'Only 1 audio track available' : `Playing: ${lang}`);
+                                setDrawer('none');
+                              }}
                           >
                             {lang}
                           </button>
@@ -1635,10 +1664,18 @@ export function PlayerPage() {
                     </div>
                   </>
                 ) : (
-                  <div style={{ fontSize: 13, color: 'var(--text-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', borderRadius: 12, background: 'var(--bg-elevated)' }}>
-                    <span>Current Stream Language</span>
+                  <div style={{ fontSize: 13, color: 'var(--text-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px', borderRadius: 12, background: 'var(--bg-elevated)' }}>
+                    <span>
+                      {audioTracks.length === 1 || hlsAudioTracks.length === 1
+                        ? 'Single Audio Track Only'
+                        : 'Current Audio'}
+                    </span>
                     <span className="badge primary">
-                      {activeStreamEnriched?.languages?.join(' / ') || (activeStreamEnriched?.isDualAudio ? 'Dual Audio' : 'Original / Default')}
+                      {audioTracks[0]?.title ||
+                        hlsAudioTracks[0]?.title ||
+                        (activeStreamEnriched?.languages?.length === 1 && !activeStreamEnriched.isDualAudio
+                          ? activeStreamEnriched.languages[0]
+                          : 'Original Audio')}
                     </span>
                   </div>
                 )}

@@ -72,6 +72,7 @@ export interface MediaItem {
   episodes?: Episode[];
   recommendations?: MediaItem[];
   streams?: StreamSource[];
+  streamTargetUrl?: string;
   headers?: Record<string, string>;
   imdbId?: string;
   tmdbId?: number;

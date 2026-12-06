@@ -234,11 +234,14 @@ export function DetailsPage() {
     };
   }, [id, initialItem, tmdbKey]);
 
+  const isEpisodic = Boolean(item && item.type !== 'movie' && item.episodes && item.episodes.length > 0);
+
   const seasons = useMemo(() => {
+    if (!isEpisodic) return [];
     const set = new Set<number>();
     for (const ep of item?.episodes || []) set.add(ep.season || 1);
     return Array.from(set).sort((a, b) => a - b);
-  }, [item?.episodes]);
+  }, [isEpisodic, item?.episodes]);
 
   useEffect(() => {
     if (seasons.length > 0 && !seasons.includes(selectedSeason)) {
@@ -247,15 +250,19 @@ export function DetailsPage() {
   }, [seasons, selectedSeason]);
 
   const seasonEpisodes = useMemo(
-    () => (item?.episodes || []).filter((e) => (e.season || 1) === selectedSeason),
-    [item?.episodes, selectedSeason],
+    () => (isEpisodic ? (item?.episodes || []).filter((e) => (e.season || 1) === selectedSeason) : []),
+    [isEpisodic, item?.episodes, selectedSeason],
   );
 
   useEffect(() => {
+    if (!isEpisodic) {
+      if (selectedEpisode) setSelectedEpisode(undefined);
+      return;
+    }
     if (!selectedEpisode && seasonEpisodes.length > 0) {
       setSelectedEpisode(seasonEpisodes[0]);
     }
-  }, [seasonEpisodes, selectedEpisode]);
+  }, [isEpisodic, seasonEpisodes, selectedEpisode]);
 
   // 2. God-Speed SSE Stream Resolver: races all Nuvio, SkyStream & Stremio providers,
   // probes real playback speed, pre-warms #1 in RAM, and pre-selects fastest mirror!
@@ -267,8 +274,8 @@ export function DetailsPage() {
     setResolvingSources(true);
     let directStreams: StreamSource[] = [];
     let latestRaceStreams: StreamSource[] = [];
-    if (ep?.streams?.length) directStreams = ep.streams;
-    else if (!ep && item.streams?.length) directStreams = item.streams;
+    if (isEpisodic && ep?.streams?.length) directStreams = ep.streams;
+    else if (item.streams?.length) directStreams = item.streams;
 
     const buildSourceCards = (list: StreamSource[]): ProviderSourceCard[] => {
       // Group cleanly by Provider + Primary Language so multi-language providers expose each language directly
@@ -322,10 +329,10 @@ export function DetailsPage() {
     }
 
     // If opened directly from an extension item, also pull loadStreams directly in parallel
-    if (item.sourceOrigin === 'extension' && item.extensionPackage && (ep?.url || item.url)) {
-      const targetUrl = ep?.url || item.url;
+    const streamTarget = (isEpisodic ? ep?.url : undefined) || item.streamTargetUrl || item.url;
+    if (item.sourceOrigin === 'extension' && item.extensionPackage && streamTarget) {
       void extensionsApi
-        .run<StreamSource[]>(item.extensionPackage, 'loadStreams', [targetUrl])
+        .run<StreamSource[]>(item.extensionPackage, 'loadStreams', [streamTarget])
         .then((res) => {
           if (Array.isArray(res) && res.length > 0 && !cancelled) {
             directStreams = [...directStreams, ...res];
@@ -340,9 +347,9 @@ export function DetailsPage() {
         title: item.title,
         imdbId: item.imdbId,
         tmdbId: item.tmdbId,
-        type: item.type,
-        season: ep?.season,
-        episode: ep?.episode,
+        type: isEpisodic ? item.type : 'movie',
+        season: isEpisodic ? ep?.season : undefined,
+        episode: isEpisodic ? ep?.episode : undefined,
         description: item.description,
       },
       {
@@ -374,9 +381,12 @@ export function DetailsPage() {
       if (s.isDualAudio || (s.languages && s.languages.length >= 2)) hasDual = true;
       for (const l of s.languages || []) langs.add(l);
     }
+    const specific = Array.from(langs).sort();
+    // Only show language filter selector when streams genuinely offer 2+ distinct audio languages
+    if (specific.length < 2) return ['all'];
     const list: string[] = ['all'];
     if (hasDual) list.push('Dual Audio');
-    for (const l of Array.from(langs).sort()) list.push(l);
+    for (const l of specific) list.push(l);
     return list;
   }, [rankedStreams]);
 
@@ -660,7 +670,10 @@ export function DetailsPage() {
                   type="button"
                   className={`pill-btn${selectedLanguage === lang ? ' primary' : ''}`}
                   style={{ padding: '4px 12px', fontSize: 12 }}
-                  onClick={() => setSelectedLanguage(lang)}
+                  onClick={() => {
+                    setSelectedLanguage(lang);
+                    sourcesScrollRef.current?.scrollTo({ left: 0, behavior: 'smooth' });
+                  }}
                 >
                   {lang === 'all' ? 'All Languages' : lang}
                 </button>
@@ -835,7 +848,7 @@ export function DetailsPage() {
 
       {/* Lower Details Content (Episodes, Cast, Trailers & Clips, Recommendations) */}
       <div className="content-pad" style={{ paddingTop: 12 }}>
-        {item.episodes && item.episodes.length > 0 && (
+        {isEpisodic && (
           <section style={{ marginBottom: 34 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12, marginBottom: 14 }}>
               <div className="shelf-title-wrap">
