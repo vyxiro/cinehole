@@ -124,6 +124,7 @@ async function synthesizeTmdbResponse(targetUrl, metaHint, mediaType, tmdbId) {
       original_title: title,
       name: title,
       original_name: title,
+      original_language: resolved.originalLanguage || 'en',
       release_date: dateStr,
       first_air_date: dateStr,
       runtime: resolved.duration || 120,
@@ -257,7 +258,39 @@ export async function runNuvioScraper({
           signal: ctrl.signal,
         });
         const buf = Buffer.from(await res.arrayBuffer());
-        const text = buf.toString('utf8');
+        let text = buf.toString('utf8');
+
+        // Verify Einthusan search HTML actually contains a matching title (never return unrelated "Spyder" for "Spider-Man: Brand New Day")
+        if (target.includes('einthusan-relay.onrender.com/search') && metaHint?.title && res.ok) {
+          const $ = cheerio.load(text);
+          const normTitle = (s) =>
+            String(s || '')
+              .toLowerCase()
+              .replace(/['’]/g, '')
+              .replace(/[^a-z0-9\s]/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+          const targetNorm = normTitle(metaHint.title);
+          const targetTokens = new Set(targetNorm.split(' ').filter(Boolean));
+          let matchedHref = '';
+          $('a[href*="/movie/watch/"]').each((_, el) => {
+            if (matchedHref) return;
+            const href = $(el).attr('href') || '';
+            const txt = normTitle($(el).text());
+            if (!txt || txt.length < 2) return;
+            const candTokens = new Set(txt.split(' ').filter(Boolean));
+            let overlap = 0;
+            for (const t of targetTokens) {
+              if (candTokens.has(t)) overlap++;
+            }
+            const f1 = (2 * overlap) / Math.max(1, targetTokens.size + candTokens.size);
+            if (txt === targetNorm || f1 >= 0.72) {
+              matchedHref = href;
+            }
+          });
+          text = matchedHref ? `<a href="${matchedHref}">${metaHint.title}</a>` : '';
+        }
+
         return {
           ok: res.ok,
           status: res.status,

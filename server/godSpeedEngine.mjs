@@ -578,6 +578,10 @@ function normalizeSkyStreamList(rawStreams, plugin) {
 }
 
 export function scoreTitleMatch(candidateTitle, targetTitle, candidateYear = null, targetYear = null) {
+  const stripBrackets = (s) =>
+    String(s || '')
+      .replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\([^)]*\b(?:full\s*movie|hindi|english|tamil|telugu|malayalam|kannada|dubbed|dual\s*audio)\b[^)]*\)/gi, ' ');
   const norm = (s) =>
     String(s || '')
       .toLowerCase()
@@ -585,8 +589,9 @@ export function scoreTitleMatch(candidateTitle, targetTitle, candidateYear = nul
       .replace(/[^a-z0-9\s]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-  const a = norm(candidateTitle);
-  const b = norm(targetTitle);
+  const targetHasBrackets = /\[/.test(String(targetTitle || ''));
+  const a = norm(targetHasBrackets ? candidateTitle : stripBrackets(candidateTitle));
+  const b = norm(targetHasBrackets ? targetTitle : stripBrackets(targetTitle));
   if (!a || !b) return 0;
 
   let base = 0;
@@ -620,6 +625,44 @@ export function scoreTitleMatch(candidateTitle, targetTitle, candidateYear = nul
   return base;
 }
 
+async function resolveSingleSkyHitStreams(plugin, hit, season, episode, prefs) {
+  let loaded = await invokeSkyPlugin(plugin, 'load', [hit.url], null, { timeoutMs: 4800, preferences: prefs }).catch(() => null);
+  let rawStreams = [];
+  if (!loaded) {
+    rawStreams = await invokeSkyPlugin(plugin, 'loadStreams', [hit.url], null, { timeoutMs: 4800, preferences: prefs }).catch(() => []);
+  } else if (Array.isArray(loaded.streams) && loaded.streams.length > 0) {
+    rawStreams = loaded.streams;
+  } else {
+    const eps = Array.isArray(loaded.episodes) ? loaded.episodes : [];
+    const targetEp =
+      season && episode
+        ? eps.find((e) => Number(e.season) === Number(season) && Number(e.episode) === Number(episode)) || eps[0]
+        : eps[0];
+    if (targetEp?.streams?.length) {
+      rawStreams = targetEp.streams;
+    } else if (targetEp?.url) {
+      rawStreams = await invokeSkyPlugin(plugin, 'loadStreams', [targetEp.url], null, { timeoutMs: 4800, preferences: prefs }).catch(() => []);
+    }
+  }
+
+  const normalized = normalizeSkyStreamList(rawStreams, plugin);
+  const hitLangs = detectStreamLanguages({ source: hit.title }).languages;
+  if (hitLangs.length === 0) return normalized;
+
+  const langTag = hitLangs.join('/');
+  return normalized.map((s) => {
+    const existing = detectStreamLanguages(s).languages;
+    const mergedLangs = existing.length > 0 ? existing : hitLangs;
+    const hasTagInSource = hitLangs.every((l) => String(s.source || '').toLowerCase().includes(l.toLowerCase()));
+    return {
+      ...s,
+      source: hasTagInSource ? s.source : `${s.source} [${langTag}]`,
+      languages: mergedLangs,
+      isDualAudio: mergedLangs.length >= 2,
+    };
+  });
+}
+
 async function runSingleSkyStreamLookup(plugin, media, season, episode, prefsMap) {
   const t0 = Date.now();
   const key = `sky:${plugin.packageName}`;
@@ -644,23 +687,44 @@ async function runSingleSkyStreamLookup(plugin, media, season, episode, prefsMap
         await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: 0 });
         return [];
       }
-      hits.sort(
-        (a, b) =>
-          scoreTitleMatch(b.title, media.title, b.year, media.year) -
-          scoreTitleMatch(a.title, media.title, a.year, media.year),
-      );
-      const bestHit = hits[0];
-      if (!bestHit || scoreTitleMatch(bestHit.title, media.title, bestHit.year, media.year) < 55) {
+      const scored = hits
+        .map((hit) => {
+          const score = scoreTitleMatch(hit.title, media.title, hit.year, media.year);
+          const langs = detectStreamLanguages({ source: hit.title }).languages;
+          // Prefer English/original first, clean " [Lang]" formatting over cluttered "Title[Lang] [Full movie]" reuploads
+          const langPref = langs.length === 0 || langs.includes('English') ? 2 : 0;
+          const cleanSpacing = /\s\[[A-Za-z]+\]$/.test(String(hit.title || '').trim()) ? 1 : 0;
+          return { hit, score, langKey: langs.sort().join(',') || 'default', langPref, cleanSpacing };
+        })
+        .filter((x) => x.score >= 70)
+        .sort((a, b) => b.score - a.score || b.langPref - a.langPref || b.cleanSpacing - a.cleanSpacing);
+
+      if (scored.length === 0) {
         await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: 0 });
         return [];
       }
-      loaded = await invokeSkyPlugin(plugin, 'load', [bestHit.url], null, { timeoutMs: 3600, preferences: prefs }).catch(() => null);
-      if (!loaded) {
-        const direct = await invokeSkyPlugin(plugin, 'loadStreams', [bestHit.url], null, { timeoutMs: 3800, preferences: prefs }).catch(() => []);
-        const list = normalizeSkyStreamList(direct, plugin);
-        await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: list.length });
-        return list;
+
+      // Deduplicate by language variant so multi-language uploads (e.g. NetMirror English/Hindi/Tamil/Telugu) all load cleanly!
+      const selectedHits = [];
+      const seenLangKeys = new Set();
+      for (const entry of scored) {
+        if (seenLangKeys.has(entry.langKey)) continue;
+        seenLangKeys.add(entry.langKey);
+        selectedHits.push(entry.hit);
+        if (selectedHits.length >= 5) break;
       }
+
+      const settledLists = await Promise.allSettled(
+        selectedHits.map((h) => resolveSingleSkyHitStreams(plugin, h, season, episode, prefs)),
+      );
+      const combined = [];
+      for (const s of settledLists) {
+        if (s.status === 'fulfilled' && Array.isArray(s.value)) {
+          combined.push(...s.value);
+        }
+      }
+      await recordProviderStat(key, { ok: true, latencyMs: Date.now() - t0, streamCount: combined.length });
+      return combined;
     }
 
     if (Array.isArray(loaded.streams) && loaded.streams.length > 0) {
